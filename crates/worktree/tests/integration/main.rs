@@ -3539,6 +3539,97 @@ async fn test_noisy_dot_git_events_do_not_emit_git_repo_update(cx: &mut TestAppC
 }
 
 #[gpui::test]
+async fn test_linked_worktree_skipped_git_events_do_not_emit_git_repo_update(
+    cx: &mut TestAppContext,
+) {
+    // In a linked worktree, git writes files such as `COMMIT_EDITMSG` under the
+    // main repository's `.git/worktrees/<name>/`. Those events must be ignored
+    // the same way they are for the main worktree.
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        path!("/main_repo"),
+        json!({
+            ".git": {
+                "HEAD": "ref: refs/heads/main",
+                "worktrees": {
+                    "feature": {
+                        "HEAD": "ref: refs/heads/feature",
+                        "commondir": "../..",
+                    }
+                }
+            },
+            "file.txt": "content",
+        }),
+    )
+    .await;
+    fs.insert_tree(
+        path!("/linked_worktree"),
+        json!({
+            ".git": "gitdir: ../main_repo/.git/worktrees/feature",
+            "file.txt": "content",
+        }),
+    )
+    .await;
+
+    let tree = Worktree::local(
+        path!("/linked_worktree").as_ref(),
+        true,
+        fs.clone(),
+        Arc::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    tree.update(cx, |tree, _| tree.as_local().unwrap().scan_complete())
+        .await;
+    cx.run_until_parked();
+
+    let repo_update_count: std::rc::Rc<std::cell::Cell<usize>> =
+        std::rc::Rc::new(std::cell::Cell::new(0));
+    tree.update(cx, {
+        let repo_update_count = repo_update_count.clone();
+        |_, cx| {
+            cx.subscribe(&cx.entity(), move |_, _, event, _| {
+                if matches!(event, Event::UpdatedGitRepositories(_)) {
+                    repo_update_count.set(repo_update_count.get() + 1);
+                }
+            })
+            .detach();
+        }
+    });
+
+    let skipped_paths = [
+        path!("/main_repo/.git/worktrees/feature/index.lock"),
+        path!("/main_repo/.git/worktrees/feature/COMMIT_EDITMSG"),
+        path!("/main_repo/.git/worktrees/feature/FETCH_HEAD"),
+        path!("/main_repo/.git/worktrees/feature/ORIG_HEAD"),
+    ];
+    for path in skipped_paths {
+        fs.emit_fs_event(path, Some(fs::PathEventKind::Changed));
+        cx.run_until_parked();
+        assert_eq!(
+            repo_update_count.get(),
+            0,
+            "event for {path} should not emit UpdatedGitRepositories"
+        );
+    }
+
+    fs.emit_fs_event(
+        path!("/main_repo/.git/worktrees/feature/HEAD"),
+        Some(fs::PathEventKind::Changed),
+    );
+    cx.run_until_parked();
+    assert!(
+        repo_update_count.get() > 0,
+        "event for the linked worktree HEAD should emit UpdatedGitRepositories"
+    );
+}
+
+#[gpui::test]
 async fn test_entry_id_is_reused_when_rename_overwrites_existing_path(cx: &mut TestAppContext) {
     init_test(cx);
     let result: Result<()> = async {
