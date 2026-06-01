@@ -27055,6 +27055,90 @@ async fn test_find_all_references_editor_reuse(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[gpui::test]
+async fn test_open_locations_in_multibuffer_highlights_every_file(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let file_names = [
+        "a.rs", "b.rs", "c.rs", "d.rs", "e.rs", "f.rs", "g.rs", "h.rs",
+    ];
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/a"),
+        serde_json::Value::Object(
+            file_names
+                .iter()
+                .map(|name| (name.to_string(), json!("fn target() {}\n")))
+                .collect(),
+        ),
+    )
+    .await;
+
+    let project = Project::test(fs, [path!("/a").as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(*window, cx);
+
+    let mut locations = std::collections::HashMap::default();
+    for name in file_names {
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(Path::new(path!("/a")).join(name), cx)
+            })
+            .await
+            .unwrap();
+        locations.insert(buffer, vec![Point::new(0, 3)..Point::new(0, 9)]);
+    }
+
+    let (editor, _) = workspace
+        .update_in(cx, |workspace, window, cx| {
+            Editor::open_locations_in_multibuffer(
+                workspace,
+                locations,
+                "References".to_string(),
+                false,
+                false,
+                MultibufferSelectionMode::First,
+                window,
+                cx,
+            )
+        })
+        .unwrap();
+
+    editor.update_in(cx, |editor, window, cx| {
+        let snapshot = editor.snapshot(window, cx);
+        let highlights = editor.all_text_background_highlights(window, cx);
+        assert_eq!(highlights.len(), file_names.len());
+
+        // The editor only asks for the highlights of the visible rows, so each
+        // one has to be found when searching just its own range.
+        for (range, _) in &highlights {
+            let search_range = snapshot.display_point_to_anchor(range.start, Bias::Left)
+                ..snapshot.display_point_to_anchor(range.end, Bias::Right);
+            let found = editor.background_highlights_in_range(search_range, &snapshot, cx.theme());
+            assert_eq!(
+                found.len(),
+                1,
+                "expected one highlight at {range:?}, found {found:?}"
+            );
+        }
+
+        let selection = editor
+            .selections
+            .newest::<Point>(&snapshot.display_snapshot);
+        let first_highlight = highlights[0].0.start.to_point(&snapshot.display_snapshot)
+            ..highlights[0].0.end.to_point(&snapshot.display_snapshot);
+        assert_eq!(
+            selection.range(),
+            first_highlight,
+            "the first reference in the multibuffer should be selected"
+        );
+    });
+}
+
 #[gpui::test]
 async fn test_find_enclosing_node_with_task(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
