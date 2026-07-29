@@ -531,6 +531,8 @@ impl ManagedNodeRuntime {
             log::info!("Extracted Node.js to {}", node_containing_dir.display())
         }
 
+        clear_npm_cache(&node_dir.join("cache")).await;
+
         // Note: Not in the `if !valid {}` so we can populate these for existing installations
         _ = fs::create_dir(node_dir.join("cache")).await;
         _ = fs::write(node_dir.join("blank_user_npmrc"), []).await;
@@ -642,7 +644,7 @@ impl NodeRuntimeTrait for ManagedNodeRuntime {
             subcommand,
             args,
         );
-        let command_env = npm_command_env(Some(&node_binary));
+        let command_env = npm_command_env(&node_binary);
 
         Ok(NpmCommand {
             path: node_binary,
@@ -695,6 +697,7 @@ impl SystemNodeRuntime {
 
         let scratch_dir = paths::data_dir().join("node");
         fs::create_dir(&scratch_dir).await.ok();
+        clear_npm_cache(&scratch_dir.join("cache")).await;
         fs::create_dir(scratch_dir.join("cache")).await.ok();
 
         Ok(Self {
@@ -780,7 +783,7 @@ impl NodeRuntimeTrait for SystemNodeRuntime {
             subcommand,
             args,
         );
-        let command_env = npm_command_env(Some(&self.node));
+        let command_env = npm_command_env(&self.node);
 
         Ok(NpmCommand {
             path: self.npm.clone(),
@@ -825,6 +828,67 @@ pub async fn read_package_installed_version(
     file.read_to_string(&mut contents).await?;
     let package_json: PackageJson = serde_json::from_str(&contents)?;
     Ok(Some(package_json.version))
+}
+
+pub async fn read_package_executable(
+    node_module_directory: PathBuf,
+    name: &str,
+) -> Result<PathBuf> {
+    let package_directory = node_module_directory.join(name);
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Bin {
+        Path(String),
+        Named(HashMap<String, String>),
+    }
+
+    #[derive(Deserialize)]
+    struct PackageJson {
+        bin: Option<Bin>,
+    }
+
+    let package_json_path = package_directory.join("package.json");
+    let mut file = fs::File::open(&package_json_path)
+        .await
+        .with_context(|| format!("opening {}", package_json_path.display()))?;
+    let mut contents = String::new();
+    file.read_to_string(&mut contents).await?;
+    let package_json: PackageJson = serde_json::from_str(&contents)
+        .with_context(|| format!("parsing {}", package_json_path.display()))?;
+
+    let relative_path = match package_json.bin {
+        Some(Bin::Path(path)) => path,
+        Some(Bin::Named(bins)) => {
+            let unscoped_name = name.rsplit('/').next().unwrap_or(name);
+            let path = if bins.len() == 1 {
+                bins.values().next()
+            } else {
+                bins.get(unscoped_name)
+            };
+            path.with_context(|| {
+                format!("npm package {name} declares no executable named {unscoped_name}")
+            })?
+            .clone()
+        }
+        None => bail!("npm package {name} declares no executable"),
+    };
+
+    Ok(package_directory.join(relative_path))
+}
+
+// The download cache is never pruned by npm, and nothing in it has to survive a
+// restart. It is removed as a whole, because deleting single downloads leaves
+// npm's index pointing at files that are gone.
+async fn clear_npm_cache(cache_dir: &Path) {
+    if let Err(error) = fs::remove_dir_all(cache_dir).await
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        log::warn!(
+            "failed to clear npm cache at {}: {error}",
+            cache_dir.display()
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -921,12 +985,10 @@ fn build_npm_command_args(
     command_args
 }
 
-fn npm_command_env(node_binary: Option<&Path>) -> HashMap<String, String> {
+pub fn npm_command_env(node_binary: &Path) -> HashMap<String, String> {
     let mut command_env = HashMap::new();
-    if let Some(node_binary) = node_binary {
-        let env_path = path_with_node_binary_prepended(node_binary).unwrap_or_default();
-        command_env.insert("PATH".into(), env_path.to_string_lossy().into_owned());
-    }
+    let env_path = path_with_node_binary_prepended(node_binary).unwrap_or_default();
+    command_env.insert("PATH".into(), env_path.to_string_lossy().into_owned());
 
     if let Ok(node_ca_certs) = env::var(NODE_CA_CERTS_ENV_VAR) {
         if !node_ca_certs.is_empty() {
@@ -961,7 +1023,10 @@ mod tests {
     use http_client::Url;
     use semver::Version;
 
-    use super::{build_npm_command_args, deserialize_npm_info_from_response, proxy_argument};
+    use super::{
+        build_npm_command_args, clear_npm_cache, deserialize_npm_info_from_response,
+        proxy_argument, read_package_executable,
+    };
 
     // Map localhost to 127.0.0.1
     // NodeRuntime without environment information can not parse `localhost` correctly.
@@ -1085,5 +1150,86 @@ mod tests {
                 "--yes".to_string(),
             ]
         );
+    }
+    fn write_package_json(node_modules: &Path, name: &str, contents: &str) -> Result<()> {
+        let package_directory = node_modules.join(name);
+        std::fs::create_dir_all(&package_directory)?;
+        std::fs::write(package_directory.join("package.json"), contents)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_package_executable() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let node_modules = temp_dir.path().join("node_modules");
+
+        write_package_json(&node_modules, "single", r#"{ "bin": "dist/cli.js" }"#)?;
+        write_package_json(
+            &node_modules,
+            "@scope/agent",
+            r#"{ "bin": { "other": "dist/other.js", "agent": "dist/agent.js" } }"#,
+        )?;
+        write_package_json(
+            &node_modules,
+            "renamed",
+            r#"{ "bin": { "something-else": "bin/run.js" } }"#,
+        )?;
+        write_package_json(&node_modules, "library", r#"{ "version": "1.0.0" }"#)?;
+        write_package_json(
+            &node_modules,
+            "ambiguous",
+            r#"{ "bin": { "one": "one.js", "two": "two.js" } }"#,
+        )?;
+
+        smol::block_on(async {
+            assert_eq!(
+                read_package_executable(node_modules.clone(), "single").await?,
+                node_modules.join("single").join("dist/cli.js")
+            );
+            assert_eq!(
+                read_package_executable(node_modules.clone(), "@scope/agent").await?,
+                node_modules.join("@scope/agent").join("dist/agent.js")
+            );
+            assert_eq!(
+                read_package_executable(node_modules.clone(), "renamed").await?,
+                node_modules.join("renamed").join("bin/run.js")
+            );
+            assert!(
+                read_package_executable(node_modules.clone(), "library")
+                    .await
+                    .is_err()
+            );
+            assert!(
+                read_package_executable(node_modules.clone(), "ambiguous")
+                    .await
+                    .is_err()
+            );
+            assert!(
+                read_package_executable(node_modules.clone(), "missing")
+                    .await
+                    .is_err()
+            );
+            anyhow::Ok(())
+        })
+    }
+
+    #[test]
+    fn test_clear_npm_cache_removes_everything() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let cache_dir = temp_dir.path().join("cache");
+        std::fs::create_dir_all(cache_dir.join("_npx").join("abc"))?;
+        std::fs::write(
+            cache_dir.join("_npx").join("abc").join("package.json"),
+            "{}",
+        )?;
+
+        smol::block_on(async {
+            clear_npm_cache(&cache_dir).await;
+            // A second call has nothing to remove and must not fail.
+            clear_npm_cache(&cache_dir).await;
+        });
+
+        assert!(!cache_dir.exists());
+        Ok(())
     }
 }

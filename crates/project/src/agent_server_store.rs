@@ -1383,36 +1383,41 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
                 .await
                 .unwrap_or_default();
 
-            let prefix_dir = paths::external_agents_dir()
+            let install_dir = paths::external_agents_dir()
                 .join("registry")
                 .join("npx")
                 .join(sanitize_path_component(&registry_id));
-            fs.create_dir(&prefix_dir).await?;
+            fs.create_dir(&install_dir).await?;
 
-            let mut exec_args = Vec::new();
-            exec_args.push("--yes".to_string());
-            exec_args.push(package.to_string());
-            if !args.is_empty() {
-                exec_args.push("--".to_string());
-                exec_args.extend(args);
-            }
-
-            let npm_command = node_runtime
-                .npm_command(
-                    Some(&prefix_dir),
-                    "exec",
-                    &exec_args.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
+            // Installing into a directory that is reused lets npm replace the
+            // previous version in place. `npm exec` keeps one full copy per
+            // requested version in its cache.
+            let package_name = npm_package_name(&package);
+            node_runtime
+                .run_npm_subcommand(
+                    Some(&install_dir),
+                    "install",
+                    &[package.as_ref(), "--save-exact"],
                 )
                 .await?;
+            let executable = node_runtime::read_package_executable(
+                install_dir.join("node_modules"),
+                package_name,
+            )
+            .await?;
 
-            env.extend(npm_command.env);
+            let node_binary = node_runtime.binary_path().await?;
+            env.extend(node_runtime::npm_command_env(&node_binary));
             env.extend(distribution_env);
             env.extend(extra_env);
             env.extend(settings_env);
 
+            let mut command_args = vec![executable.to_string_lossy().into_owned()];
+            command_args.extend(args);
+
             let command = AgentServerCommand {
-                path: npm_command.path,
-                args: npm_command.args,
+                path: node_binary,
+                args: command_args,
                 env: Some(env),
             };
 
@@ -1422,6 +1427,14 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+}
+
+/// Returns the package name of an npm package spec such as `@scope/name@1.2.3`.
+fn npm_package_name(package_spec: &str) -> &str {
+    match package_spec.rsplit_once('@') {
+        Some((package_name, _)) if !package_name.is_empty() => package_name,
+        _ => package_spec,
     }
 }
 
@@ -1729,5 +1742,25 @@ impl settings::Settings for AllAgentServersSettings {
                 .map(|(k, v)| (k, v.into()))
                 .collect(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::npm_package_name;
+
+    #[test]
+    fn test_npm_package_name() {
+        assert_eq!(npm_package_name("agent-package@1.2.3"), "agent-package");
+        assert_eq!(
+            npm_package_name("@scope/agent-package@1.2.3-beta.1"),
+            "@scope/agent-package"
+        );
+        assert_eq!(
+            npm_package_name("@scope/agent-package"),
+            "@scope/agent-package"
+        );
+        assert_eq!(npm_package_name("agent-package@latest"), "agent-package");
+        assert_eq!(npm_package_name("agent-package"), "agent-package");
     }
 }
