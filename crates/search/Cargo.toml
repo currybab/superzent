@@ -53,6 +53,7 @@ gpui = { workspace = true, features = ["test-support"] }
 language = { workspace = true, features = ["test-support"] }
 lsp.workspace = true
 pretty_assertions.workspace = true
+proto.workspace = true
 unindent.workspace = true
 workspace = { workspace = true, features = ["test-support"] }
 
