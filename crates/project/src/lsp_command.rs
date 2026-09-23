@@ -3389,26 +3389,34 @@ impl LspCommand for InlayHints {
         let force_no_type_left_padding =
             lsp_adapter.name.0.as_ref() == "typescript-language-server";
 
-        let hints = message.unwrap_or_default().into_iter().map(|lsp_hint| {
-            let resolve_state = if InlayHints::can_resolve_inlays(&lsp_server.capabilities()) {
-                ResolveState::CanResolve(lsp_server.server_id(), lsp_hint.data.clone())
-            } else {
-                ResolveState::Resolved
-            };
+        // A position past a line's end is clipped to the line end, as the LSP specification
+        // asks for. A line past the last one has no such rule, so those hints are dropped
+        // instead of being moved to the end of the buffer.
+        let last_row = buffer.read_with(&cx, |buffer, _| buffer.max_point().row);
+        let hints = message
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|lsp_hint| lsp_hint.position.line <= last_row)
+            .map(|lsp_hint| {
+                let resolve_state = if InlayHints::can_resolve_inlays(&lsp_server.capabilities()) {
+                    ResolveState::CanResolve(lsp_server.server_id(), lsp_hint.data.clone())
+                } else {
+                    ResolveState::Resolved
+                };
 
-            let buffer = buffer.clone();
-            cx.spawn(async move |cx| {
-                InlayHints::lsp_to_project_hint(
-                    lsp_hint,
-                    &buffer,
-                    server_id,
-                    resolve_state,
-                    force_no_type_left_padding,
-                    cx,
-                )
-                .await
-            })
-        });
+                let buffer = buffer.clone();
+                cx.spawn(async move |cx| {
+                    InlayHints::lsp_to_project_hint(
+                        lsp_hint,
+                        &buffer,
+                        server_id,
+                        resolve_state,
+                        force_no_type_left_padding,
+                        cx,
+                    )
+                    .await
+                })
+            });
         future::join_all(hints)
             .await
             .into_iter()
