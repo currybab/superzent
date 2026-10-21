@@ -4038,6 +4038,46 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn automatic_preview_leaves_a_reordered_editor_tab_alone(cx: &mut TestAppContext) {
+        let (project, workspace, multi_workspace) = markdown_workspace(
+            cx,
+            json!({ "note.md": "# Note\n", "other.txt": "other\n" }),
+            false,
+        )
+        .await;
+        open_project_file(cx, &project, &multi_workspace, "other.txt", None, true).await;
+        let editor = open_project_file(cx, &project, &multi_workspace, "note.md", None, true)
+            .await
+            .downcast::<Editor>()
+            .unwrap();
+        cx.update(|cx| set_auto_preview_enabled(cx, true));
+
+        multi_workspace
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.active_pane().update(cx, |pane, cx| {
+                        pane.add_item(Box::new(editor.clone()), true, true, Some(0), window, cx);
+                    });
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        workspace.read_with(cx, |workspace, cx| {
+            let pane = workspace.active_pane().read(cx);
+            assert_eq!(
+                pane.index_for_item(&editor),
+                Some(0),
+                "the editor tab should have moved to the front"
+            );
+            assert!(
+                workspace.active_item_as::<MarkdownSplitView>(cx).is_none(),
+                "moving a tab must not open the automatic preview"
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn automatic_preview_reports_unsaved_source_edits(cx: &mut TestAppContext) {
         let (project, workspace, multi_workspace) =
             markdown_workspace(cx, json!({ "note.md": "- [ ] task\n" }), false).await;
