@@ -14868,7 +14868,6 @@ dependencies = [
  "smol",
  "tempfile",
  "thiserror 2.0.21",
- "urlencoding",
  "util",
  "which 6.0.3",
 ]
