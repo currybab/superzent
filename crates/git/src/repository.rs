@@ -1562,8 +1562,17 @@ impl GitRepository for RealGitRepository {
         self.executor
             .spawn(async move {
                 let git = git_binary?;
+                // Use `%gs` (reflog subject), not `%s` (commit subject). See
+                // https://github.com/zed-industries/zed/issues/55234 for further
+                // context.
+                //
+                // The list of stashes is the reflog of `refs/stash`, and `git stash
+                // store -m` only adds a reflog entry for an existing stash commit. So
+                // `%s` returns the original message however often a stash is renamed
+                // externally, while `%gs` reads the message that `store -m` updates
+                // and matches what `git stash list` shows by default.
                 let output = git
-                    .build_command(&["stash", "list", "--pretty=format:%gd%x00%H%x00%ct%x00%s"])
+                    .build_command(&["stash", "list", "--pretty=format:%gd%x00%H%x00%ct%x00%gs"])
                     .output()
                     .await?;
                 if output.status.success() {
@@ -1571,7 +1580,7 @@ impl GitRepository for RealGitRepository {
                     stdout.parse()
                 } else {
                     let stderr = String::from_utf8_lossy(&output.stderr);
-                    anyhow::bail!("git status failed: {stderr}");
+                    anyhow::bail!("git stash list failed: {stderr}");
                 }
             })
             .boxed()
@@ -3600,6 +3609,69 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(blame.entries, Vec::new());
+    }
+
+    #[gpui::test]
+    async fn test_stash_entries_reflect_external_rename(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        git2::Repository::init(repo_dir.path()).unwrap();
+        let file_path = repo_dir.path().join("file");
+        smol::fs::write(&file_path, "initial").await.unwrap();
+        let repo = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+        repo.stage_paths(vec![repo_path("file")], Arc::new(HashMap::default()))
+            .await
+            .unwrap();
+        repo.commit(
+            "Initial commit".into(),
+            None,
+            CommitOptions::default(),
+            AskPassDelegate::new(&mut cx.to_async(), |_, _, _| {}),
+            Arc::new(checkpoint_author_envs()),
+        )
+        .await
+        .unwrap();
+
+        smol::fs::write(&file_path, "modified").await.unwrap();
+        let git = async |args: &[&str]| {
+            let output = repo
+                .git_binary()
+                .unwrap()
+                .build_command(args)
+                .envs(checkpoint_author_envs())
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        git(&["stash", "push", "-m", "original name"]).await;
+
+        // Tools such as lazygit rename a stash by storing its commit again with a new
+        // message, which only changes the reflog.
+        let stash_sha = git(&["rev-parse", "stash@{0}"]).await;
+        git(&["stash", "drop"]).await;
+        git(&["stash", "store", "-m", "On master: renamed", &stash_sha]).await;
+
+        let stash = repo.stash_entries().await.unwrap();
+        assert_eq!(stash.entries.len(), 1);
+        assert!(
+            stash.entries[0].message.contains("renamed"),
+            "stash message was {:?}",
+            stash.entries[0].message
+        );
     }
 
     #[gpui::test]
