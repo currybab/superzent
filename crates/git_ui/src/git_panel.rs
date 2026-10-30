@@ -715,6 +715,7 @@ pub struct GitPanel {
     commit_history_scroll_handle: UniformListScrollHandle,
     commit_history_shas: Vec<Oid>,
     focused_history_entry: Option<usize>,
+    active_history_sha: Option<Oid>,
     history_keyboard_nav: bool,
     _repo_subscriptions: Vec<Subscription>,
 
@@ -796,10 +797,18 @@ impl GitPanel {
         let fs = app_state.fs.clone();
         let git_store = project.read(cx).git_store().clone();
         let active_repository = project.read(cx).active_repository(cx);
+        let workspace_entity = cx.entity();
 
         cx.new(|cx| {
             let focus_handle = cx.focus_handle();
             cx.on_focus(&focus_handle, window, Self::focus_in).detach();
+
+            cx.subscribe(&workspace_entity, |this, _, event, cx| {
+                if let workspace::Event::ActiveItemChanged = event {
+                    this.update_active_history_sha(cx);
+                }
+            })
+            .detach();
 
             let mut was_sort_by_path = GitPanelSettings::get_global(cx).sort_by_path;
             let mut was_tree_view = GitPanelSettings::get_global(cx).tree_view;
@@ -951,6 +960,7 @@ impl GitPanel {
                 commit_history_scroll_handle: UniformListScrollHandle::new(),
                 commit_history_shas: Vec::new(),
                 focused_history_entry: None,
+                active_history_sha: None,
                 history_keyboard_nav: false,
                 _repo_subscriptions: Vec::new(),
                 _settings_subscription,
@@ -3589,6 +3599,7 @@ impl GitPanel {
             self.commit_history_key = None;
             self.commit_history_unpushed_key = None;
             self._repo_subscriptions.clear();
+            self.update_active_history_sha(cx);
         }
         if self.active_tab == GitPanelTab::History {
             self.load_commit_history(cx);
@@ -4986,8 +4997,42 @@ impl GitPanel {
             .focused_history_entry
             .is_none_or(|index| index >= self.commit_history_shas.len())
         {
-            self.focused_history_entry = (!self.commit_history_shas.is_empty()).then_some(0);
+            // Start from the commit open in the active tab when nothing is focused yet.
+            self.focused_history_entry = self
+                .active_history_entry_index()
+                .or_else(|| (!self.commit_history_shas.is_empty()).then_some(0));
         }
+    }
+
+    fn active_history_entry_index(&self) -> Option<usize> {
+        let active_history_sha = self.active_history_sha?;
+        self.commit_history_shas
+            .iter()
+            .position(|sha| *sha == active_history_sha)
+    }
+
+    fn update_active_history_sha(&mut self, cx: &mut Context<Self>) {
+        let active_history_sha = maybe!({
+            let repository = self.active_repository.as_ref()?;
+            let commit_view = self
+                .workspace
+                .upgrade()?
+                .read(cx)
+                .active_item_as::<CommitView>(cx)?;
+            let commit_view = commit_view.read(cx);
+            if commit_view.repository() != repository {
+                return None;
+            }
+            commit_view.commit_sha().parse().ok()
+        });
+        if self.active_history_sha == active_history_sha {
+            return;
+        }
+        self.active_history_sha = active_history_sha;
+        if let Some(index) = self.active_history_entry_index() {
+            self.focused_history_entry = Some(index);
+        }
+        cx.notify();
     }
 
     fn git_remote(&self, cx: &mut App) -> Option<GitRemote> {
@@ -5139,6 +5184,7 @@ impl GitPanel {
         let scroll_handle = self.commit_history_scroll_handle.clone();
         let remote = self.git_remote(cx);
         let focused_history_entry = self.focused_history_entry;
+        let active_history_sha = self.active_history_sha;
         let show_focus_border = self.history_keyboard_nav;
         let is_panel_focused = self.focus_handle.is_focused(window);
         let unpushed_shas = self.commit_history_unpushed_shas.clone();
@@ -5218,6 +5264,7 @@ impl GitPanel {
 
                                     let is_unpushed = unpushed_shas.contains(sha);
                                     let is_focused = focused_history_entry == Some(index);
+                                    let is_active = active_history_sha == Some(*sha);
                                     let workspace = workspace.clone();
                                     let repository = repository.clone();
                                     let sha_for_click = sha_string;
@@ -5247,7 +5294,15 @@ impl GitPanel {
                                                 )
                                             },
                                         )
-                                        .hover(|style| style.bg(cx.theme().colors().element_hover))
+                                        .when_else(
+                                            is_active,
+                                            |this| this.bg(cx.theme().colors().element_selected),
+                                            |this| {
+                                                this.hover(|style| {
+                                                    style.bg(cx.theme().colors().element_hover)
+                                                })
+                                            },
+                                        )
                                         .child(
                                             h_flex()
                                                 .gap_1()
@@ -7511,6 +7566,118 @@ mod tests {
             assert!(!panel.commit_history_load_finished);
             assert!(!panel.commit_history_is_loading);
         });
+    }
+
+    #[gpui::test]
+    async fn test_history_tab_highlights_opened_commit_view(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/root/project"),
+            json!({
+                ".git": {},
+                "a.txt": "hello",
+            }),
+        )
+        .await;
+
+        let commits = vec![graph_commit(b'3'), graph_commit(b'2'), graph_commit(b'1')];
+        let middle_sha = commits[1].sha;
+        fs.set_branch_name(Path::new(path!("/root/project/.git")), Some("main"));
+        fs.set_graph_commits(Path::new(path!("/root/project/.git")), commits);
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/root/project"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+
+        cx.read(|cx| {
+            project
+                .read(cx)
+                .worktrees(cx)
+                .next()
+                .unwrap()
+                .read(cx)
+                .as_local()
+                .unwrap()
+                .scan_complete()
+        })
+        .await;
+        cx.executor().run_until_parked();
+
+        let panel = workspace.update_in(cx, GitPanel::new);
+        let handle = cx.update_window_entity(&panel, |panel, _, _| {
+            std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
+        });
+        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        handle.await;
+
+        panel.update(cx, |panel, cx| panel.show_history_tab(cx));
+        for _ in 0..10 {
+            cx.executor().run_until_parked();
+            if panel.read_with(cx, |panel, _| panel.commit_history_load_finished) {
+                break;
+            }
+        }
+        let history_state = |cx: &mut VisualTestContext| {
+            panel.read_with(cx, |panel, _| {
+                (panel.active_history_sha, panel.focused_history_entry)
+            })
+        };
+        assert_eq!(
+            history_state(cx),
+            (None, Some(0)),
+            "no commit should be highlighted before one is opened"
+        );
+
+        let repository = panel.read_with(cx, |panel, _| panel.active_repository.clone().unwrap());
+        cx.update(|window, cx| {
+            CommitView::open(
+                middle_sha.to_string(),
+                repository.downgrade(),
+                workspace.downgrade(),
+                None,
+                None,
+                window,
+                cx,
+            );
+        });
+        cx.executor().run_until_parked();
+        assert_eq!(history_state(cx), (Some(middle_sha), Some(1)));
+        let commit_view = workspace
+            .read_with(cx, |workspace, cx| {
+                workspace.active_item_as::<CommitView>(cx)
+            })
+            .unwrap();
+
+        let worktree_id = project.read_with(cx, |project, cx| {
+            project.worktrees(cx).next().unwrap().read(cx).id()
+        });
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_path((worktree_id, rel_path("a.txt")), None, true, window, cx)
+            })
+            .await
+            .unwrap();
+        cx.executor().run_until_parked();
+        assert_eq!(
+            history_state(cx),
+            (None, Some(1)),
+            "switching to a non-commit tab should clear the highlight but keep the cursor"
+        );
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.active_pane().update(cx, |pane, cx| {
+                let index = pane.index_for_item(&commit_view).unwrap();
+                pane.activate_item(index, true, true, window, cx);
+            });
+        });
+        cx.executor().run_until_parked();
+        assert_eq!(history_state(cx), (Some(middle_sha), Some(1)));
     }
 
     #[gpui::test]
