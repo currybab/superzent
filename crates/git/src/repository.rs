@@ -3675,6 +3675,42 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_diff_stat_for_repository_root(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        git2::Repository::init(repo_dir.path()).unwrap();
+        let file_path = repo_dir.path().join("file");
+        smol::fs::write(&file_path, "initial\n").await.unwrap();
+        let repo = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+        repo.stage_paths(vec![repo_path("file")], Arc::new(HashMap::default()))
+            .await
+            .unwrap();
+        repo.commit(
+            "Initial commit".into(),
+            None,
+            CommitOptions::default(),
+            AskPassDelegate::new(&mut cx.to_async(), |_, _, _| {}),
+            Arc::new(checkpoint_author_envs()),
+        )
+        .await
+        .unwrap();
+        smol::fs::write(&file_path, "modified\n").await.unwrap();
+
+        let root = RepoPath::from_rel_path(RelPath::empty());
+        let diff_stat = repo.diff_stat(&[root]).await.unwrap();
+        assert_eq!(diff_stat.entries.len(), 1);
+        assert_eq!(diff_stat.entries[0].0, repo_path("file"));
+    }
+
+    #[gpui::test]
     async fn test_checkpoint_basic(cx: &mut TestAppContext) {
         disable_git_global_config();
 
