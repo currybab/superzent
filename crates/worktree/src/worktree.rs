@@ -2841,6 +2841,16 @@ impl BackgroundScannerState {
 
     fn reuse_entry_id(&mut self, entry: &mut Entry) {
         if let Some(mtime) = entry.mtime {
+            let existing_entry = self.snapshot.entry_for_path(&entry.path);
+
+            // An excluded symlink can share this inode without representing a rename
+            if let Some(existing_entry) = existing_entry
+                && existing_entry.inode == entry.inode
+            {
+                entry.id = existing_entry.id;
+                return;
+            }
+
             // If an entry with the same inode was removed from the worktree during this scan,
             // then it *might* represent the same file or directory. But the OS might also have
             // re-used the inode for a completely different file or directory.
@@ -2852,7 +2862,7 @@ impl BackgroundScannerState {
                 if removed_entry.mtime == Some(mtime) || removed_entry.path == entry.path {
                     entry.id = removed_entry.id;
                 }
-            } else if let Some(existing_entry) = self.snapshot.entry_for_path(&entry.path) {
+            } else if let Some(existing_entry) = existing_entry {
                 entry.id = existing_entry.id;
             }
         }
@@ -2864,6 +2874,15 @@ impl BackgroundScannerState {
         path: &RelPath,
         metadata: &fs::Metadata,
     ) -> ProjectEntryId {
+        let existing_entry = self.snapshot.entry_for_path(path);
+
+        // An excluded symlink can share this inode without representing a rename
+        if let Some(existing_entry) = existing_entry
+            && existing_entry.inode == metadata.inode
+        {
+            return existing_entry.id;
+        }
+
         // If an entry with the same inode was removed from the worktree during this scan,
         // then it *might* represent the same file or directory. But the OS might also have
         // re-used the inode for a completely different file or directory.
@@ -2875,7 +2894,7 @@ impl BackgroundScannerState {
             if removed_entry.mtime == Some(metadata.mtime) || *removed_entry.path == *path {
                 return removed_entry.id;
             }
-        } else if let Some(existing_entry) = self.snapshot.entry_for_path(path) {
+        } else if let Some(existing_entry) = existing_entry {
             return existing_entry.id;
         }
         ProjectEntryId::new(next_entry_id)
