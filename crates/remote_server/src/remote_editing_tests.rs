@@ -1389,6 +1389,93 @@ async fn test_remote_root_rename(cx: &mut TestAppContext, server_cx: &mut TestAp
 }
 
 #[gpui::test]
+async fn test_remote_private_files(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/project"),
+        json!({
+            ".env": "TOKEN=secret\n",
+            "nested": { ".env.local": "TOKEN=secret\n" },
+            "custom.env": "TOKEN=secret\n",
+            "public.env": "TOKEN=secret\n",
+        }),
+    )
+    .await;
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    server_cx.update_global::<SettingsStore, _>(|store, cx| {
+        store
+            .set_server_settings(r#"{"private_files": ["...", "**/custom.env"]}"#, cx)
+            .expect("valid server settings");
+    });
+
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/project"), true, cx)
+        })
+        .await
+        .expect("open remote worktree");
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+
+    for (path, is_private) in [
+        (".env", true),
+        ("nested/.env.local", true),
+        ("custom.env", true),
+        ("public.env", false),
+    ] {
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_buffer((worktree_id, rel_path(path)), cx)
+            })
+            .await
+            .expect("open remote buffer");
+        buffer.read_with(cx, |buffer, _| {
+            assert_eq!(
+                buffer.file().expect("remote file").is_private(),
+                is_private,
+                "{path}"
+            );
+        });
+    }
+}
+
+#[gpui::test]
+async fn test_remote_private_file_rename(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(path!("/project"), json!({".env": "TOKEN=secret\n"}))
+        .await;
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/project"), true, cx)
+        })
+        .await
+        .expect("open remote worktree");
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/project/.env"), cx)
+        })
+        .await
+        .expect("open remote env file");
+    buffer.read_with(cx, |buffer, _| {
+        assert!(buffer.file().expect("remote file").is_private());
+    });
+
+    for (from, to, is_private) in [
+        (path!("/project/.env"), path!("/project/public.env"), false),
+        (path!("/project/public.env"), path!("/project/.env"), true),
+    ] {
+        fs.rename(Path::new(from), Path::new(to), Default::default())
+            .await
+            .expect("rename remote file");
+        cx.run_until_parked();
+        buffer.read_with(cx, |buffer, _| {
+            assert_eq!(buffer.file().expect("remote file").is_private(), is_private);
+        });
+    }
+}
+
+#[gpui::test]
 async fn test_remote_rename_entry(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
     let fs = FakeFs::new(server_cx.executor());
     fs.insert_tree(
