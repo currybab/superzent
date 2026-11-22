@@ -8,12 +8,12 @@ use askpass::EncryptedPassword;
 use editor::Editor;
 use extension_host::ExtensionStore;
 use futures::{FutureExt as _, channel::oneshot, select};
-use gpui::{AppContext, AsyncApp, PromptLevel, WindowHandle};
+use gpui::{AppContext, AsyncApp, Entity, PromptLevel, WindowHandle};
 
 use project::trusted_worktrees;
 use remote::{
-    DockerConnectionOptions, Interactive, RemoteConnection, RemoteConnectionOptions,
-    SshConnectionOptions,
+    ConnectionState, DockerConnectionOptions, Interactive, RemoteClient, RemoteConnection,
+    RemoteConnectionOptions, SshConnectionOptions,
 };
 pub use settings::SshConnection;
 use settings::{DevContainerConnection, ExtendingVec, RegisterSetting, Settings, WslConnection};
@@ -153,6 +153,24 @@ pub async fn open_remote_project(
     let mut reconnect_target = None;
 
     if let Some((existing_window, existing_workspace)) = existing {
+        let reconnecting_client = cx.update(|cx| {
+            existing_workspace
+                .read(cx)
+                .project()
+                .read(cx)
+                .remote_client()
+                .filter(|client| {
+                    client.read(cx).connection_state() == ConnectionState::Reconnecting
+                })
+        });
+        if let Some(reconnecting_client) = reconnecting_client {
+            existing_window.update(cx, |multi_workspace, window, cx| {
+                window.activate_window();
+                multi_workspace.activate(existing_workspace.clone(), cx);
+            })?;
+            wait_while_reconnecting(&reconnecting_client, cx).await;
+        }
+
         let remote_connection = cx.update(|cx| {
             existing_workspace
                 .read(cx)
@@ -543,6 +561,21 @@ async fn path_exists(connection: &Arc<dyn RemoteConnection>, path: &Path) -> boo
     child.status().await.is_ok_and(|status| status.success())
 }
 
+async fn wait_while_reconnecting(remote_client: &Entity<RemoteClient>, cx: &mut AsyncApp) {
+    let (reconnect_ended_tx, reconnect_ended_rx) = oneshot::channel();
+    let mut reconnect_ended_tx = Some(reconnect_ended_tx);
+    let _subscription = cx.update(|cx| {
+        cx.observe(remote_client, move |remote_client, cx| {
+            if remote_client.read(cx).connection_state() != ConnectionState::Reconnecting
+                && let Some(reconnect_ended_tx) = reconnect_ended_tx.take()
+            {
+                reconnect_ended_tx.send(()).ok();
+            }
+        })
+    });
+    reconnect_ended_rx.await.ok();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,7 +584,6 @@ mod tests {
     use gpui::{AppContext, TestAppContext};
     use http_client::BlockedHttpClient;
     use node_runtime::NodeRuntime;
-    use remote::RemoteClient;
     use remote_server::{HeadlessAppState, HeadlessProject};
     use serde_json::json;
     use util::path;
@@ -924,6 +956,93 @@ mod tests {
                 });
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_open_waits_for_reconnecting_workspace(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
+        server_cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
+
+        let (opts, server_session, connect_guard) = RemoteClient::fake_server(cx, server_cx);
+        let remote_fs = FakeFs::new(server_cx.executor());
+        remote_fs
+            .insert_tree(
+                path!("/project"),
+                json!({ "src": { "main.rs": "fn main() {}" } }),
+            )
+            .await;
+        server_cx.update(HeadlessProject::init);
+        let languages = Arc::new(language::LanguageRegistry::new(server_cx.executor()));
+        let _headless = server_cx.new(|cx| {
+            HeadlessProject::new(
+                HeadlessAppState {
+                    session: server_session,
+                    fs: remote_fs,
+                    http_client: Arc::new(BlockedHttpClient),
+                    node_runtime: NodeRuntime::unavailable(),
+                    languages,
+                    extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
+                    startup_time: std::time::Instant::now(),
+                },
+                false,
+                cx,
+            )
+        });
+        drop(connect_guard);
+
+        let paths = vec![PathBuf::from(path!("/project"))];
+        open_remote_project(
+            opts.clone(),
+            paths.clone(),
+            app_state.clone(),
+            workspace::OpenOptions::default(),
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+        cx.run_until_parked();
+
+        let window_remote_client = |cx: &mut TestAppContext| {
+            let window = cx.update(|cx| cx.windows()[0].downcast::<MultiWorkspace>().unwrap());
+            window
+                .read_with(cx, |multi_workspace, cx| {
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .project()
+                        .read(cx)
+                        .remote_client()
+                        .unwrap()
+                })
+                .unwrap()
+        };
+        let client = window_remote_client(cx);
+        client.update(cx, |client, cx| client.force_heartbeat_timeout(0, cx));
+        assert_eq!(
+            client.read_with(cx, |client, _| client.connection_state()),
+            ConnectionState::Reconnecting
+        );
+
+        open_remote_project(
+            opts,
+            paths,
+            app_state,
+            workspace::OpenOptions::default(),
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+        assert_eq!(window_remote_client(cx), client);
+        assert_eq!(
+            client.read_with(cx, |client, _| client.connection_state()),
+            ConnectionState::Connected
+        );
     }
 
     fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {
