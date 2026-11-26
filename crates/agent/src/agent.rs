@@ -619,7 +619,7 @@ impl NativeAgent {
             .filter_map(|name| {
                 worktree
                     .entry_for_path(RelPath::unix(name).unwrap())
-                    .filter(|entry| entry.is_file())
+                    .filter(|entry| entry.is_file() && !entry.is_fifo)
                     .map(|entry| entry.path.clone())
             })
             .next();

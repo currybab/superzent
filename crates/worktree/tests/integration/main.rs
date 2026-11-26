@@ -581,6 +581,118 @@ async fn test_symlinked_dir_inside_project(cx: &mut TestAppContext) {
     });
 }
 
+#[cfg(unix)]
+#[gpui::test]
+async fn test_real_fs_scan_does_not_block_on_special_git_files(cx: &mut TestAppContext) {
+    use std::{
+        fs::OpenOptions,
+        sync::mpsc::{self, RecvTimeoutError},
+        time::Duration,
+    };
+
+    cx.executor().allow_parking();
+    init_test(cx);
+
+    let temp_root = TempTree::new(json!({
+        "commondir_gitdir": {},
+        "project": {
+            "commondir_checkout": {},
+            "nested": {
+                "a.rs": "",
+            },
+            "src": {
+                "b.rs": "",
+            },
+        },
+    }));
+    let project_root = temp_root.path().join("project");
+    let commondir_gitdir = temp_root.path().join("commondir_gitdir");
+    let fifo_with_writer = project_root.join("src").join(GITIGNORE);
+    let fifos = [
+        project_root.join("nested").join(DOT_GIT),
+        commondir_gitdir.join("commondir"),
+        fifo_with_writer.clone(),
+    ];
+    for fifo in &fifos {
+        let status = util::command::new_command("mkfifo")
+            .arg(fifo)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success(), "mkfifo {fifo:?} failed");
+    }
+    std::fs::write(
+        project_root.join("commondir_checkout").join(DOT_GIT),
+        format!("gitdir: {}\n", commondir_gitdir.display()),
+    )
+    .unwrap();
+    let fifo_writer = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo_with_writer)
+        .unwrap();
+
+    let (scan_finished_tx, scan_finished_rx) = mpsc::channel::<()>();
+    let fifo_releaser = std::thread::spawn(move || {
+        if scan_finished_rx.recv_timeout(Duration::from_secs(10)) != Err(RecvTimeoutError::Timeout)
+        {
+            return false;
+        }
+        drop(fifo_writer);
+        while scan_finished_rx.recv_timeout(Duration::from_millis(1))
+            == Err(RecvTimeoutError::Timeout)
+        {
+            for fifo in &fifos {
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(fifo)
+                    .log_err();
+            }
+        }
+        true
+    });
+
+    let tree = Worktree::local(
+        project_root.as_path(),
+        true,
+        Arc::new(RealFs::new(None, cx.executor())),
+        Arc::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+    drop(scan_finished_tx);
+    let scanner_blocked = fifo_releaser.join().unwrap();
+
+    tree.read_with(cx, |tree, _| {
+        assert_eq!(
+            (
+                tree.entries(true, 0)
+                    .map(|entry| entry.path.as_ref())
+                    .collect::<Vec<_>>(),
+                scanner_blocked,
+            ),
+            (
+                vec![
+                    rel_path(""),
+                    rel_path("commondir_checkout"),
+                    rel_path("nested"),
+                    rel_path("nested/a.rs"),
+                    rel_path("src"),
+                    rel_path("src/.gitignore"),
+                    rel_path("src/b.rs"),
+                ],
+                false,
+            )
+        );
+    });
+}
+
 #[cfg(target_os = "macos")]
 #[gpui::test]
 async fn test_renaming_case_only(cx: &mut TestAppContext) {
