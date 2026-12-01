@@ -15,10 +15,10 @@ use git::{
     status::{FileStatus, StatusCode},
 };
 use gpui::{
-    Action, AsyncApp, ClickEvent, Corner, DismissEvent, Div, Entity, FocusHandle, Focusable,
-    FontWeight, KeyContext, MouseButton, MouseDownEvent, MouseMoveEvent, Point, PromptLevel,
-    ScrollStrategy, Stateful, Subscription, Task, UniformListScrollHandle, WeakEntity, actions,
-    anchored, deferred, uniform_list,
+    Action, AsyncApp, ClickEvent, Corner, DismissEvent, Div, Entity, EntityId, FocusHandle,
+    Focusable, FontWeight, KeyContext, MouseButton, MouseDownEvent, MouseMoveEvent, Point,
+    PromptLevel, ScrollStrategy, Stateful, Subscription, Task, UniformListScrollHandle, WeakEntity,
+    actions, anchored, deferred, uniform_list,
 };
 use language::LineEnding;
 use project::{
@@ -31,6 +31,7 @@ use project::{
 use settings::{GitPanelChangesLayout, Settings as _, SettingsStore};
 use std::ops::Range;
 use ui::{ContextMenu, Scrollbars, Tooltip, WithScrollbar, prelude::*};
+use util::ResultExt as _;
 
 use workspace::{Pane, PreviewTabsSettings, Workspace, notifications::DetachAndPromptErr as _};
 
@@ -392,6 +393,10 @@ pub(crate) struct ChangesView {
     selected_row: Option<usize>,
     hovered_row: Option<usize>,
     stage_anchor: Option<RepoPath>,
+    /// Files whose discard is being confirmed or run. macOS shows prompts
+    /// asynchronously, so clicks made before the first one appears would otherwise
+    /// queue more prompts and discard the same file again with its stale status.
+    pending_discards: HashSet<(EntityId, RepoPath)>,
     preview_open: Task<Option<()>>,
     latest_open: usize,
     context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
@@ -437,6 +442,7 @@ impl ChangesView {
             selected_row: None,
             hovered_row: None,
             stage_anchor: None,
+            pending_discards: HashSet::default(),
             preview_open: Task::ready(None),
             latest_open: 0,
             context_menu: None,
@@ -762,7 +768,16 @@ impl ChangesView {
         let Some(repository) = self.active_repository.clone() else {
             return;
         };
-        let files = self.row_files(row);
+        let repository_id = repository.entity_id();
+        let files = self
+            .row_files(row)
+            .into_iter()
+            .filter(|file| {
+                !self
+                    .pending_discards
+                    .contains(&(repository_id, file.repo_path.clone()))
+            })
+            .collect::<Vec<_>>();
         let message = match files.as_slice() {
             [] => return,
             [file] if file.is_missing_from_index() => format!(
@@ -778,6 +793,11 @@ impl ChangesView {
                 files.len()
             ),
         };
+        self.pending_discards.extend(
+            files
+                .iter()
+                .map(|file| (repository_id, file.repo_path.clone())),
+        );
         if skip_prompt {
             self.discard_files(repository, files, window, cx);
             return;
@@ -790,14 +810,24 @@ impl ChangesView {
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
-            if prompt.await? != 0 {
-                return anyhow::Ok(());
-            }
+            // A dropped prompt is treated like a cancelled one.
+            let confirmed = matches!(prompt.await, Ok(0));
             this.update_in(cx, |this, window, cx| {
-                this.discard_files(repository, files, window, cx)
+                if confirmed {
+                    this.discard_files(repository, files, window, cx)
+                } else {
+                    this.finish_discards(repository_id, &files);
+                }
             })
         })
         .detach_and_log_err(cx);
+    }
+
+    fn finish_discards(&mut self, repository_id: EntityId, files: &[ChangedFile]) {
+        for file in files {
+            self.pending_discards
+                .remove(&(repository_id, file.repo_path.clone()));
+        }
     }
 
     fn discard_files(
@@ -808,6 +838,8 @@ impl ChangesView {
         cx: &mut Context<Self>,
     ) {
         let project = self.project.clone();
+        let repository_id = repository.entity_id();
+        let pending_files = files.clone();
         // Files can be staged or reverted elsewhere while the prompt is open, and
         // discarding by their old status would throw away newly staged contents.
         let files = {
@@ -836,41 +868,50 @@ impl ChangesView {
             .map(|file| file.repo_path.clone())
             .collect::<Vec<_>>();
 
-        let task = cx.spawn(async move |_, cx| {
-            repository
-                .update(cx, |repository, cx| {
-                    repository.unstage_entries(intent_to_add, cx)
-                })
-                .await?;
-            for file in missing_from_index {
-                let Some(project_path) = project_path_for(&repository, &file.repo_path, cx) else {
-                    continue;
-                };
-                let delete = project.update(cx, |project, cx| {
-                    project.delete_file(project_path, true, cx)
-                });
-                if let Some(delete) = delete {
-                    delete.await?;
-                }
-            }
-
-            if !worktree_only.is_empty() {
-                let repo_paths = worktree_only
-                    .iter()
-                    .map(|file| file.repo_path.clone())
-                    .collect::<Vec<_>>();
+        let task = cx.spawn(async move |this, cx| {
+            let result = async {
                 repository
                     .update(cx, |repository, cx| {
-                        repository.checkout_files("HEAD", repo_paths, cx)
+                        repository.unstage_entries(intent_to_add, cx)
                     })
                     .await?;
-                reload_dirty_buffers(&project, &repository, &worktree_only, cx).await?;
-            }
+                for file in missing_from_index {
+                    let Some(project_path) = project_path_for(&repository, &file.repo_path, cx)
+                    else {
+                        continue;
+                    };
+                    let delete = project.update(cx, |project, cx| {
+                        project.delete_file(project_path, true, cx)
+                    });
+                    if let Some(delete) = delete {
+                        delete.await?;
+                    }
+                }
 
-            for file in partially_staged {
-                restore_from_index(&project, &repository, &file.repo_path, cx).await?;
+                if !worktree_only.is_empty() {
+                    let repo_paths = worktree_only
+                        .iter()
+                        .map(|file| file.repo_path.clone())
+                        .collect::<Vec<_>>();
+                    repository
+                        .update(cx, |repository, cx| {
+                            repository.checkout_files("HEAD", repo_paths, cx)
+                        })
+                        .await?;
+                    reload_dirty_buffers(&project, &repository, &worktree_only, cx).await?;
+                }
+
+                for file in partially_staged {
+                    restore_from_index(&project, &repository, &file.repo_path, cx).await?;
+                }
+                anyhow::Ok(())
             }
-            anyhow::Ok(())
+            .await;
+            this.update(cx, |this, _| {
+                this.finish_discards(repository_id, &pending_files)
+            })
+            .log_err();
+            result
         });
         task.detach_and_prompt_err("Failed to discard changes", window, cx, |error, _, _| {
             Some(error.to_string())
@@ -2967,6 +3008,65 @@ mod tests {
                 "  U c.txt",
             ]
         );
+    }
+
+    #[gpui::test]
+    async fn test_repeated_discards_of_a_file_run_once(cx: &mut TestAppContext) {
+        let (fs, _workspace, view, mut cx) = setup(cx).await;
+        let cx = &mut cx;
+
+        select_file(&view, ChangesSection::Unstaged, "c.txt", cx);
+        for _ in 0..3 {
+            view.update_in(cx, |view, window, cx| {
+                view.discard_selected(&RestoreFile { skip_prompt: true }, window, cx)
+            });
+        }
+        cx.run_until_parked();
+
+        assert_eq!(cx.pending_prompt(), None);
+        assert!(!fs.is_file(Path::new(path!("/project/c.txt"))).await);
+    }
+
+    #[gpui::test]
+    async fn test_repeated_discard_clicks_prompt_once(cx: &mut TestAppContext) {
+        let (fs, _workspace, view, mut cx) = setup(cx).await;
+        let cx = &mut cx;
+
+        select_file(&view, ChangesSection::Unstaged, "c.txt", cx);
+        for _ in 0..3 {
+            view.update_in(cx, |view, window, cx| {
+                view.discard_selected(&RestoreFile { skip_prompt: false }, window, cx)
+            });
+        }
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Discard");
+        cx.run_until_parked();
+
+        assert_eq!(cx.pending_prompt(), None);
+        assert!(!fs.is_file(Path::new(path!("/project/c.txt"))).await);
+    }
+
+    #[gpui::test]
+    async fn test_cancelled_discards_can_be_retried(cx: &mut TestAppContext) {
+        let (fs, _workspace, view, mut cx) = setup(cx).await;
+        let cx = &mut cx;
+
+        select_file(&view, ChangesSection::Unstaged, "c.txt", cx);
+        view.update_in(cx, |view, window, cx| {
+            view.discard_selected(&RestoreFile { skip_prompt: false }, window, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert!(fs.is_file(Path::new(path!("/project/c.txt"))).await);
+
+        view.update_in(cx, |view, window, cx| {
+            view.discard_selected(&RestoreFile { skip_prompt: false }, window, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Discard");
+        cx.run_until_parked();
+        assert!(!fs.is_file(Path::new(path!("/project/c.txt"))).await);
     }
 
     #[gpui::test]
