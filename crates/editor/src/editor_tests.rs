@@ -26766,6 +26766,50 @@ async fn test_find_all_references_with_reversed_server_range(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+async fn test_goto_definition_queries_symbol_under_selection(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            definition_provider: Some(lsp::OneOf::Left(true)),
+            ..lsp::ServerCapabilities::default()
+        },
+        cx,
+    )
+    .await;
+
+    let cases = [
+        ("fn f() { ˇfirst + second; }", 9),
+        ("fn f() { «firstˇ» + second; }", 13),
+        ("fn f() { «ˇfirst» + second; }", 9),
+        ("fn f() { «first + sˇ»econd; }", 17),
+        ("fn f() { «ˇfirst + s»econd; }", 9),
+    ];
+    for (state, expected_column) in cases {
+        cx.set_state(state);
+        let expected_position = lsp::Position::new(0, expected_column);
+        let mut definition_requests = cx
+            .lsp
+            .set_request_handler::<lsp::request::GotoDefinition, _, _>(
+                move |params, _| async move {
+                    assert_eq!(
+                        params.text_document_position_params.position, expected_position,
+                        "wrong query position for {state:?}"
+                    );
+                    Ok(None)
+                },
+            );
+
+        cx.update_editor(|editor, window, cx| editor.go_to_definition(&GoToDefinition, window, cx))
+            .await
+            .expect("go to definition failed");
+        definition_requests
+            .next()
+            .await
+            .expect("go to definition should query the server");
+    }
+}
+
+#[gpui::test]
 async fn test_goto_definition_no_fallback(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     cx.update(|cx| {

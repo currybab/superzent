@@ -18486,6 +18486,19 @@ impl Editor {
         self.go_to_definition_of_kind(GotoDefinitionKind::Type, true, window, cx)
     }
 
+    fn definition_query_offset(&self, cx: &mut Context<Self>) -> MultiBufferOffset {
+        let snapshot = self.display_snapshot(cx);
+        let selection = self.selections.newest::<MultiBufferOffset>(&snapshot);
+        let head = selection.head();
+        if selection.is_empty() || selection.reversed {
+            return head;
+        }
+        match snapshot.buffer_snapshot().reversed_chars_at(head).next() {
+            Some(last_selected) => head - last_selected.len_utf8(),
+            None => head,
+        }
+    }
+
     fn go_to_definition_of_kind(
         &mut self,
         kind: GotoDefinitionKind,
@@ -18496,10 +18509,7 @@ impl Editor {
         let Some(provider) = self.semantics_provider.clone() else {
             return Task::ready(Ok(Navigated::No));
         };
-        let head = self
-            .selections
-            .newest::<MultiBufferOffset>(&self.display_snapshot(cx))
-            .head();
+        let head = self.definition_query_offset(cx);
         let buffer = self.buffer.read(cx);
         let Some((buffer, head)) = buffer.text_anchor_for_position(head, cx) else {
             return Task::ready(Ok(Navigated::No));
