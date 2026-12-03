@@ -2105,7 +2105,7 @@ impl EditorElement {
                 (is_singleton && scrollbar_settings.diagnostics != ScrollbarDiagnostics::None && snapshot.buffer_snapshot().has_diagnostics())
                 ||
                 // Cursors out of sight
-                non_visible_cursors
+                (scrollbar_settings.cursors && non_visible_cursors)
                 ||
                 // Scrollmanager
                 editor.scroll_manager.scrollbars_visible()
