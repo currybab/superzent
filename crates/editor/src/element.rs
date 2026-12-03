@@ -78,7 +78,7 @@ use std::{
     cmp::{self, Ordering},
     fmt::{self, Write},
     iter, mem,
-    ops::{Deref, Range},
+    ops::{Deref, Range, RangeInclusive},
     path::{self, Path},
     rc::Rc,
     sync::Arc,
@@ -2087,8 +2087,10 @@ impl EditorElement {
             ShowScrollbar::Auto => {
                 let editor = self.editor.read(cx);
                 let is_singleton = editor.buffer_kind(cx) == ItemBufferKind::Singleton;
+                let is_multibuffer_diff_view =
+                    !is_singleton && snapshot.buffer_snapshot().all_diff_hunks_expanded();
                 // Git
-                (is_singleton && scrollbar_settings.git_diff && snapshot.buffer_snapshot().has_diff_hunks())
+                ((is_singleton || is_multibuffer_diff_view) && scrollbar_settings.git_diff && snapshot.buffer_snapshot().has_diff_hunks())
                 ||
                 // Buffer Search Results
                 (is_singleton && scrollbar_settings.search_results && editor.has_background_highlights(HighlightKey::BufferSearchHighlights))
@@ -7191,7 +7193,14 @@ impl EditorElement {
         cx: &mut App,
     ) {
         self.editor.update(cx, |editor, cx| {
-            if editor.buffer_kind(cx) != ItemBufferKind::Singleton
+            let is_singleton = editor.buffer_kind(cx) == ItemBufferKind::Singleton;
+            let is_multibuffer_diff_view = !is_singleton
+                && layout
+                    .position_map
+                    .snapshot
+                    .buffer_snapshot()
+                    .all_diff_hunks_expanded();
+            if !(is_singleton || is_multibuffer_diff_view)
                 || !editor
                     .scrollbar_marker_state
                     .should_refresh(scrollbar_layout.hitbox.size)
@@ -7213,6 +7222,16 @@ impl EditorElement {
                         .background_spawn(async move {
                             let max_point = snapshot.display_snapshot.buffer_snapshot().max_point();
                             let mut marker_quads = Vec::new();
+                            if is_multibuffer_diff_view {
+                                if scrollbar_settings.git_diff {
+                                    marker_quads.extend(scrollbar_layout.diff_view_marker_quads(
+                                        &snapshot.display_snapshot,
+                                        &theme,
+                                    ));
+                                }
+                                return Arc::from(marker_quads);
+                            }
+
                             if scrollbar_settings.git_diff {
                                 let marker_row_ranges =
                                     snapshot.buffer_snapshot().diff_hunks().map(|hunk| {
@@ -7245,10 +7264,10 @@ impl EditorElement {
                                         }
                                     });
 
-                                marker_quads.extend(
-                                    scrollbar_layout
-                                        .marker_quads_for_ranges(marker_row_ranges, Some(0)),
-                                );
+                                marker_quads.extend(scrollbar_layout.marker_quads_for_ranges(
+                                    marker_row_ranges,
+                                    Some(ScrollbarMarkerColumn::GIT_DIFF),
+                                ));
                             }
 
                             for (background_highlight_id, (_, background_ranges)) in
@@ -7282,10 +7301,10 @@ impl EditorElement {
                                             color,
                                         }
                                     });
-                                    marker_quads.extend(
-                                        scrollbar_layout
-                                            .marker_quads_for_ranges(marker_row_ranges, Some(1)),
-                                    );
+                                    marker_quads.extend(scrollbar_layout.marker_quads_for_ranges(
+                                        marker_row_ranges,
+                                        Some(ScrollbarMarkerColumn::HIGHLIGHTS),
+                                    ));
                                 }
                             }
 
@@ -7344,10 +7363,10 @@ impl EditorElement {
                                         color,
                                     }
                                 });
-                                marker_quads.extend(
-                                    scrollbar_layout
-                                        .marker_quads_for_ranges(marker_row_ranges, Some(2)),
-                                );
+                                marker_quads.extend(scrollbar_layout.marker_quads_for_ranges(
+                                    marker_row_ranges,
+                                    Some(ScrollbarMarkerColumn::DIAGNOSTICS),
+                                ));
                             }
 
                             Arc::from(marker_quads)
@@ -11657,6 +11676,64 @@ struct ColoredRange<T> {
     color: Hsla,
 }
 
+#[derive(Clone, Copy)]
+struct ScrollbarMarkerColumn {
+    index: usize,
+    count: usize,
+}
+
+impl ScrollbarMarkerColumn {
+    const GIT_DIFF: Self = Self { index: 0, count: 3 };
+    const HIGHLIGHTS: Self = Self { index: 1, count: 3 };
+    const DIAGNOSTICS: Self = Self { index: 2, count: 3 };
+    // A split diff shows both sides on one scrollbar, where a modified hunk has deleted and
+    // added lines on the same rows, so each kind gets its own half of the track.
+    const DIFF_VIEW_DELETED: Self = Self { index: 0, count: 2 };
+    const DIFF_VIEW_ADDED: Self = Self { index: 1, count: 2 };
+}
+
+/// The display rows of the added and deleted lines in a diff view. The rows of a split diff's
+/// two sides line up, so the other side's lines are reported in this side's rows.
+pub(crate) fn diff_view_marker_row_ranges(
+    snapshot: &DisplaySnapshot,
+) -> Vec<(DiffHunkStatusKind, RangeInclusive<DisplayRow>)> {
+    iter::once(snapshot)
+        .chain(snapshot.companion_snapshot())
+        .flat_map(|snapshot| {
+            let buffer_snapshot = snapshot.buffer_snapshot();
+            buffer_snapshot
+                .row_infos(MultiBufferRow(0))
+                .filter_map(|row_info| {
+                    let row = row_info.multibuffer_row?;
+                    match row_info.diff_status?.kind {
+                        kind @ (DiffHunkStatusKind::Added | DiffHunkStatusKind::Deleted) => {
+                            Some((kind, row..=row))
+                        }
+                        DiffHunkStatusKind::Modified => None,
+                    }
+                })
+                .coalesce(|(kind, rows), (next_kind, next_rows)| {
+                    if kind == next_kind && rows.end().0 + 1 == next_rows.start().0 {
+                        Ok((kind, *rows.start()..=*next_rows.end()))
+                    } else {
+                        Err(((kind, rows), (next_kind, next_rows)))
+                    }
+                })
+                .map(move |(kind, rows)| {
+                    let start_row = MultiBufferPoint::new(rows.start().0, 0)
+                        .to_display_point(snapshot)
+                        .row();
+                    let end_row =
+                        MultiBufferPoint::new(rows.end().0, buffer_snapshot.line_len(*rows.end()))
+                            .to_display_point(snapshot)
+                            .row();
+                    (kind, start_row..=end_row.max(start_row))
+                })
+        })
+        .sorted_by_key(|(_, rows)| *rows.start())
+        .collect()
+}
+
 impl Along for ScrollbarAxes {
     type Unit = bool;
 
@@ -11944,18 +12021,52 @@ impl ScrollbarLayout {
             .is_some_and(|bounds| bounds.contains(position))
     }
 
+    fn diff_view_marker_quads(
+        &self,
+        snapshot: &DisplaySnapshot,
+        theme: &theme::Theme,
+    ) -> Vec<PaintQuad> {
+        let row_ranges = diff_view_marker_row_ranges(snapshot);
+        [
+            (
+                DiffHunkStatusKind::Deleted,
+                ScrollbarMarkerColumn::DIFF_VIEW_DELETED,
+                theme.colors().version_control_deleted,
+            ),
+            (
+                DiffHunkStatusKind::Added,
+                ScrollbarMarkerColumn::DIFF_VIEW_ADDED,
+                theme.colors().version_control_added,
+            ),
+        ]
+        .into_iter()
+        .flat_map(|(kind, column, color)| {
+            let colored_ranges = row_ranges
+                .iter()
+                .filter(|(range_kind, _)| *range_kind == kind)
+                .map(|(_, rows)| ColoredRange {
+                    start: *rows.start(),
+                    end: *rows.end(),
+                    color,
+                });
+            self.marker_quads_for_ranges(colored_ranges, Some(column))
+        })
+        .collect()
+    }
+
     fn marker_quads_for_ranges(
         &self,
         row_ranges: impl IntoIterator<Item = ColoredRange<DisplayRow>>,
-        column: Option<usize>,
+        column: Option<ScrollbarMarkerColumn>,
     ) -> Vec<PaintQuad> {
         struct MinMax {
             min: Pixels,
             max: Pixels,
         }
         let (x_range, height_limit) = if let Some(column) = column {
-            let column_width = ((self.hitbox.size.width - Self::BORDER_WIDTH) / 3.0).floor();
-            let start = Self::BORDER_WIDTH + (column as f32 * column_width);
+            let column_width =
+                ((self.hitbox.size.width - Self::BORDER_WIDTH) / column.count as f32).floor();
+            let start = Self::BORDER_WIDTH + (column.index as f32 * column_width);
             let end = start + column_width;
             (
                 Range { start, end },

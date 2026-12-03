@@ -610,6 +610,14 @@ impl SplittableEditor {
                         }
                     }
                 }
+                EditorEvent::BufferEdited => {
+                    // The scrollbar on the right also marks this side's deleted lines.
+                    this.rhs_editor.update(cx, |editor, cx| {
+                        editor.scrollbar_marker_state.dirty = true;
+                        cx.notify();
+                    });
+                    cx.emit(event.clone());
+                }
                 _ => cx.emit(event.clone()),
             },
         )];
@@ -2719,6 +2727,137 @@ mod tests {
             fff"
             .unindent(),
             &mut cx,
+        );
+    }
+
+    async fn init_diff_view_marker_test(
+        style: DiffViewStyle,
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<SplittableEditor>, &mut VisualTestContext) {
+        use rope::Point;
+        use unindent::Unindent as _;
+
+        let (editor, mut cx) = init_test(cx, SoftWrap::EditorWidth, style).await;
+
+        let base_text = "
+            aaa
+            bbb
+            ccc
+            ddd
+            eee
+            fff
+        "
+        .unindent();
+        let current_text = "
+            aaa
+            ddd
+            EEE
+            fff
+            ggg
+        "
+        .unindent();
+
+        let (buffer, diff) = buffer_with_diff(&base_text, &current_text, &mut cx);
+
+        editor.update(cx, |editor, cx| {
+            let path = PathKey::for_buffer(&buffer, cx);
+            editor.set_excerpts_for_path(
+                path,
+                buffer.clone(),
+                vec![Point::new(0, 0)..buffer.read(cx).max_point()],
+                0,
+                diff.clone(),
+                cx,
+            );
+        });
+
+        cx.run_until_parked();
+        (editor, cx)
+    }
+
+    fn diff_view_marker_row_ranges(
+        editor: &Entity<SplittableEditor>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<(
+        buffer_diff::DiffHunkStatusKind,
+        std::ops::RangeInclusive<crate::DisplayRow>,
+    )> {
+        let snapshot = editor.update_in(cx, |editor, window, cx| {
+            editor
+                .rhs_editor
+                .update(cx, |editor, cx| editor.snapshot(window, cx))
+        });
+        crate::element::diff_view_marker_row_ranges(&snapshot.display_snapshot)
+    }
+
+    #[gpui::test]
+    async fn test_diff_view_marker_row_ranges_in_split_view(cx: &mut gpui::TestAppContext) {
+        use crate::DisplayRow;
+        use buffer_diff::DiffHunkStatusKind;
+
+        let (editor, cx) = init_diff_view_marker_test(DiffViewStyle::Split, cx).await;
+
+        // The right side only contains the added lines, so the deleted rows
+        // have to come from the left side.
+        assert_eq!(
+            diff_view_marker_row_ranges(&editor, cx),
+            vec![
+                (DiffHunkStatusKind::Deleted, DisplayRow(3)..=DisplayRow(4)),
+                (DiffHunkStatusKind::Added, DisplayRow(6)..=DisplayRow(6)),
+                (DiffHunkStatusKind::Deleted, DisplayRow(6)..=DisplayRow(6)),
+                (DiffHunkStatusKind::Added, DisplayRow(8)..=DisplayRow(8)),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_diff_view_marker_row_ranges_in_unified_view(cx: &mut gpui::TestAppContext) {
+        use crate::DisplayRow;
+        use buffer_diff::DiffHunkStatusKind;
+
+        let (editor, cx) = init_diff_view_marker_test(DiffViewStyle::Unified, cx).await;
+
+        assert_eq!(
+            diff_view_marker_row_ranges(&editor, cx),
+            vec![
+                (DiffHunkStatusKind::Deleted, DisplayRow(3)..=DisplayRow(4)),
+                (DiffHunkStatusKind::Deleted, DisplayRow(6)..=DisplayRow(6)),
+                (DiffHunkStatusKind::Added, DisplayRow(7)..=DisplayRow(7)),
+                (DiffHunkStatusKind::Added, DisplayRow(9)..=DisplayRow(9)),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_diff_view_paints_scrollbar_markers(cx: &mut gpui::TestAppContext) {
+        use theme::ActiveTheme as _;
+
+        let (editor, cx) = init_diff_view_marker_test(DiffViewStyle::Split, cx).await;
+        let rhs_editor = editor.read_with(cx, |editor, _| editor.rhs_editor.clone());
+
+        editor_content_with_blocks_and_width(&rhs_editor, px(3000.0), cx);
+        cx.run_until_parked();
+
+        let colors = cx.update(|_, cx| {
+            let colors = cx.theme().colors();
+            (colors.version_control_deleted, colors.version_control_added)
+        });
+        let marker_colors = rhs_editor.read_with(cx, |editor, _| {
+            editor
+                .scrollbar_marker_state
+                .markers
+                .iter()
+                .map(|marker| marker.background)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            marker_colors,
+            vec![
+                colors.0.into(),
+                colors.0.into(),
+                colors.1.into(),
+                colors.1.into()
+            ]
         );
     }
 
