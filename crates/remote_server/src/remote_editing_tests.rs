@@ -10,6 +10,10 @@ use language_model::LanguageModelToolResultContent;
 
 use extension::ExtensionHostProxy;
 use fs::{FakeFs, Fs};
+use git::{
+    Oid,
+    repository::{GRAPH_CHUNK_SIZE, GraphCommitData, InitialGraphCommitData, LogOrder, LogSource},
+};
 use gpui::{AppContext as _, Entity, SharedString, TestAppContext};
 use http_client::{BlockedHttpClient, FakeHttpClient};
 use language::{
@@ -24,6 +28,7 @@ use node_runtime::NodeRuntime;
 use project::{
     ProgressToken, Project,
     agent_server_store::AgentServerCommand,
+    git_store::{CommitDataState, Repository},
     search::{SearchQuery, SearchResult},
 };
 use remote::RemoteClient;
@@ -1914,6 +1919,225 @@ async fn test_remote_git_branches(cx: &mut TestAppContext, server_cx: &mut TestA
     });
 
     assert_eq!(server_branch.name(), "totally-new-branch");
+}
+
+fn graph_commit(index: u32, parents: &[u32]) -> Arc<InitialGraphCommitData> {
+    Arc::new(InitialGraphCommitData {
+        sha: graph_commit_sha(index),
+        parents: parents.iter().copied().map(graph_commit_sha).collect(),
+        ref_names: if index == 0 {
+            vec!["HEAD -> refs/heads/main".into()]
+        } else {
+            Vec::new()
+        },
+    })
+}
+
+fn graph_commit_sha(index: u32) -> Oid {
+    let mut bytes = [0xab; 20];
+    bytes[..4].copy_from_slice(&index.to_be_bytes());
+    Oid::from_bytes(&bytes).unwrap()
+}
+
+fn loaded_graph_commits(
+    repository: &Entity<Repository>,
+    log_source: &LogSource,
+    cx: &mut TestAppContext,
+) -> Vec<(Oid, Vec<Oid>, Vec<SharedString>)> {
+    repository.update(cx, |repository, cx| {
+        let graph_data =
+            repository.graph_data(log_source.clone(), LogOrder::DateOrder, 0..usize::MAX, cx);
+        assert_eq!(graph_data.error, None);
+        assert!(!graph_data.is_loading);
+        graph_data
+            .commits
+            .iter()
+            .map(|commit| {
+                (
+                    commit.sha,
+                    commit.parents.to_vec(),
+                    commit.ref_names.clone(),
+                )
+            })
+            .collect()
+    })
+}
+
+#[gpui::test]
+async fn test_remote_git_graph_data(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code"),
+        json!({
+            "project1": {
+                ".git": {},
+                "README.md": "# project 1",
+            },
+        }),
+    )
+    .await;
+
+    let dot_git = Path::new(path!("/code/project1/.git"));
+    // More commits than the server sends in one response, so the client has to page through them.
+    let commit_count = 25 * GRAPH_CHUNK_SIZE as u32 + 7;
+    let commits = (0..commit_count)
+        .map(|index| {
+            if index + 1 < commit_count {
+                graph_commit(index, &[index + 1])
+            } else {
+                graph_commit(index, &[])
+            }
+        })
+        .collect::<Vec<_>>();
+    fs.set_branch_name(dot_git, Some("main"));
+    fs.set_graph_commits(dot_git, commits.clone());
+
+    let (project, _headless_project) = init_test(&fs, cx, server_cx).await;
+    let (_worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project1"), true, cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    let repository = project.update(cx, |project, cx| project.active_repository(cx).unwrap());
+    let log_source = LogSource::Branch("refs/heads/main".into());
+
+    repository.update(cx, |repository, cx| {
+        let graph_data =
+            repository.graph_data(log_source.clone(), LogOrder::DateOrder, 0..usize::MAX, cx);
+        assert!(graph_data.is_loading);
+        assert!(graph_data.commits.is_empty());
+    });
+    cx.run_until_parked();
+
+    let expected_commits = commits
+        .iter()
+        .map(|commit| {
+            (
+                commit.sha,
+                commit.parents.to_vec(),
+                commit.ref_names.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        loaded_graph_commits(&repository, &log_source, cx),
+        expected_commits
+    );
+
+    let new_commits = vec![graph_commit(commit_count, &[0]), graph_commit(0, &[])];
+    fs.set_graph_commits(dot_git, new_commits.clone());
+    fs.set_branch_name(dot_git, Some("feature"));
+    cx.run_until_parked();
+
+    repository.read_with(cx, |repository, _| {
+        assert!(
+            repository
+                .get_graph_data(log_source.clone(), LogOrder::DateOrder)
+                .is_none(),
+            "changing the branch should invalidate the graph data of a remote repository"
+        );
+    });
+
+    let log_source = LogSource::Branch("refs/heads/feature".into());
+    repository.update(cx, |repository, cx| {
+        repository.graph_data(log_source.clone(), LogOrder::DateOrder, 0..usize::MAX, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        loaded_graph_commits(&repository, &log_source, cx)
+            .into_iter()
+            .map(|(sha, _, _)| sha)
+            .collect::<Vec<_>>(),
+        new_commits
+            .iter()
+            .map(|commit| commit.sha)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[gpui::test]
+async fn test_remote_git_commit_data(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code"),
+        json!({
+            "project1": {
+                ".git": {},
+                "README.md": "# project 1",
+            },
+        }),
+    )
+    .await;
+
+    let dot_git = Path::new(path!("/code/project1/.git"));
+    let commit_data = [
+        GraphCommitData {
+            sha: graph_commit_sha(0),
+            parents: [graph_commit_sha(1)].into_iter().collect(),
+            author_name: "Ada".into(),
+            author_email: "ada@example.com".into(),
+            commit_timestamp: 1_700_000_100,
+            subject: "Second commit".into(),
+        },
+        GraphCommitData {
+            sha: graph_commit_sha(1),
+            parents: Default::default(),
+            author_name: "Grace".into(),
+            author_email: "grace@example.com".into(),
+            commit_timestamp: 1_700_000_000,
+            subject: "Initial commit".into(),
+        },
+    ];
+    fs.set_branch_name(dot_git, Some("main"));
+    fs.set_commit_data(dot_git, commit_data.clone());
+
+    let (project, _headless_project) = init_test(&fs, cx, server_cx).await;
+    let (_worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project1"), true, cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    let repository = project.update(cx, |project, cx| project.active_repository(cx).unwrap());
+    let missing_sha = graph_commit_sha(2);
+
+    repository.update(cx, |repository, cx| {
+        for sha in commit_data
+            .iter()
+            .map(|commit| commit.sha)
+            .chain([missing_sha])
+        {
+            assert!(matches!(
+                repository.fetch_commit_data(sha, cx),
+                CommitDataState::Loading
+            ));
+        }
+    });
+    cx.run_until_parked();
+
+    repository.update(cx, |repository, cx| {
+        for expected in &commit_data {
+            let CommitDataState::Loaded(loaded) = repository.fetch_commit_data(expected.sha, cx)
+            else {
+                panic!("commit data for {} was not loaded", expected.sha);
+            };
+            assert_eq!(loaded.sha, expected.sha);
+            assert_eq!(loaded.parents, expected.parents);
+            assert_eq!(loaded.author_name, expected.author_name);
+            assert_eq!(loaded.author_email, expected.author_email);
+            assert_eq!(loaded.commit_timestamp, expected.commit_timestamp);
+            assert_eq!(loaded.subject, expected.subject);
+        }
+        assert!(matches!(
+            repository.fetch_commit_data(missing_sha, cx),
+            CommitDataState::Loading
+        ));
+    });
 }
 
 #[gpui::test]
