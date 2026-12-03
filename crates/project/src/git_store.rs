@@ -33,9 +33,9 @@ use git::{
     parse_git_remote_url,
     repository::{
         Branch, CommitDetails, CommitDiff, CommitFile, CommitOptions, DiffType, FetchOptions,
-        GitRepository, GitRepositoryCheckpoint, GraphCommitData, InitialGraphCommitData, LogOrder,
-        LogSource, PushOptions, Remote, RemoteCommandOutput, RepoPath, ResetMode,
-        UpstreamTrackingStatus, Worktree as GitWorktree,
+        GRAPH_CHUNK_SIZE, GitRepository, GitRepositoryCheckpoint, GraphCommitData,
+        InitialGraphCommitData, LogOrder, LogSource, PushOptions, Remote, RemoteCommandOutput,
+        RepoPath, ResetMode, UpstreamTrackingStatus, Worktree as GitWorktree,
     },
     stash::{GitStash, StashEntry},
     status::{
@@ -44,8 +44,8 @@ use git::{
     },
 };
 use gpui::{
-    App, AppContext, AsyncApp, Context, Entity, EventEmitter, SharedString, Subscription, Task,
-    WeakEntity,
+    App, AppContext, AsyncApp, BackgroundExecutor, Context, Entity, EventEmitter, SharedString,
+    Subscription, Task, WeakEntity,
 };
 use language::{
     Buffer, BufferEvent, Language, LanguageRegistry,
@@ -73,7 +73,7 @@ use std::{
         Arc,
         atomic::{self, AtomicU64},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use sum_tree::{Edit, SumTree, TreeMap};
 use task::Shell;
@@ -89,6 +89,10 @@ use worktree::{
     UpdatedGitRepositoriesSet, UpdatedGitRepository, Worktree,
 };
 use zeroize::Zeroize;
+
+const COMMIT_DATA_HANDLER_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+const REMOTE_COMMIT_DATA_BATCH_SIZE: usize = 64;
+const REMOTE_GRAPH_DATA_PAGE_SIZE: usize = 10 * GRAPH_CHUNK_SIZE;
 
 pub struct GitStore {
     state: GitStoreState,
@@ -562,6 +566,8 @@ impl GitStore {
         client.add_entity_request_handler(Self::handle_show);
         client.add_entity_request_handler(Self::handle_load_commit_diff);
         client.add_entity_request_handler(Self::handle_file_history);
+        client.add_entity_request_handler(Self::handle_get_initial_graph_data);
+        client.add_entity_request_handler(Self::handle_get_commit_data);
         client.add_entity_request_handler(Self::handle_checkout_files);
         client.add_entity_request_handler(Self::handle_open_commit_message_buffer);
         client.add_entity_request_handler(Self::handle_set_index_text);
@@ -2692,6 +2698,94 @@ impl GitStore {
         })
     }
 
+    async fn handle_get_initial_graph_data(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::GetInitialGraphData>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::GetInitialGraphDataResponse> {
+        let payload = envelope.payload;
+        let repository_id = RepositoryId::from_proto(payload.repository_id);
+        let repository_handle = Self::repository_for_request(&this, repository_id, &mut cx)?;
+        let log_order = log_order_from_proto(payload.log_order());
+        let log_source = log_source_from_proto(
+            payload
+                .log_source
+                .context("missing initial graph data log source")?,
+        )?;
+        let skip = usize::try_from(payload.skip)?;
+
+        // A full channel means a wake-up is already pending, so dropped sends are fine.
+        let (repository_event_tx, repository_event_rx) = smol::channel::bounded(1);
+        let _subscription = cx.update(|cx| {
+            cx.subscribe(&repository_handle, move |_, _: &RepositoryEvent, _| {
+                repository_event_tx.try_send(()).ok();
+            })
+        });
+        // Waiting with a strong handle would keep a removed repository alive, and with it the
+        // subscription that is supposed to end this wait.
+        let repository_handle = repository_handle.downgrade();
+
+        loop {
+            let (commits, has_more) = repository_handle.update(&mut cx, |repository, cx| {
+                let GraphDataResponse {
+                    commits,
+                    is_loading,
+                    error,
+                } = repository.graph_data(log_source.clone(), log_order, 0..usize::MAX, cx);
+                if let Some(error) = error {
+                    bail!("{error}");
+                }
+                let page = commits
+                    .iter()
+                    .skip(skip)
+                    .take(REMOTE_GRAPH_DATA_PAGE_SIZE)
+                    .map(|commit| initial_graph_commit_to_proto(commit))
+                    .collect::<Vec<_>>();
+                let has_more = is_loading || commits.len().saturating_sub(skip) > page.len();
+                Ok((page, has_more))
+            })??;
+
+            if !commits.is_empty() || !has_more {
+                return Ok(proto::GetInitialGraphDataResponse { commits, has_more });
+            }
+
+            repository_event_rx
+                .recv()
+                .await
+                .context("repository was dropped while loading graph data")?;
+        }
+    }
+
+    async fn handle_get_commit_data(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::GetCommitData>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::GetCommitDataResponse> {
+        let repository_id = RepositoryId::from_proto(envelope.payload.repository_id);
+        let repository_handle = Self::repository_for_request(&this, repository_id, &mut cx)?;
+        let shas = envelope
+            .payload
+            .shas
+            .iter()
+            .map(|sha| Oid::from_str(sha))
+            .collect::<Result<Vec<_>>>()?;
+        anyhow::ensure!(
+            shas.len() <= REMOTE_COMMIT_DATA_BATCH_SIZE,
+            "requested commit data for {} commits, the limit is {REMOTE_COMMIT_DATA_BATCH_SIZE}",
+            shas.len()
+        );
+
+        let commits = repository_handle
+            .update(&mut cx, |repository, cx| {
+                repository.read_commit_data(shas, cx)
+            })
+            .await?;
+
+        Ok(proto::GetCommitDataResponse {
+            commits: commits.iter().map(commit_data_to_proto).collect(),
+        })
+    }
+
     async fn handle_reset(
         this: Entity<Self>,
         envelope: TypedEnvelope<proto::GitReset>,
@@ -3980,15 +4074,8 @@ impl Repository {
             })
             .shared();
 
-        cx.subscribe_self(move |this, event: &RepositoryEvent, _| match event {
-            RepositoryEvent::BranchChanged => {
-                if this.scan_id > 1 {
-                    this.initial_graph_data.clear();
-                }
-            }
-            _ => {}
-        })
-        .detach();
+        cx.subscribe_self(Self::invalidate_graph_data_on_branch_change)
+            .detach();
 
         Repository {
             this: cx.weak_entity(),
@@ -4028,6 +4115,9 @@ impl Repository {
         let repository_state = RemoteRepositoryState { project_id, client };
         let job_sender = Self::spawn_remote_git_worker(repository_state.clone(), cx);
         let repository_state = Task::ready(Ok(RepositoryState::Remote(repository_state))).shared();
+        cx.subscribe_self(Self::invalidate_graph_data_on_branch_change)
+            .detach();
+
         Self {
             this: cx.weak_entity(),
             snapshot,
@@ -4044,6 +4134,16 @@ impl Repository {
             initial_graph_data: Default::default(),
             commit_data: Default::default(),
             graph_commit_data_handler: GraphCommitHandlerState::Closed,
+        }
+    }
+
+    fn invalidate_graph_data_on_branch_change(
+        &mut self,
+        event: &RepositoryEvent,
+        _: &mut Context<Self>,
+    ) {
+        if matches!(event, RepositoryEvent::BranchChanged) && self.scan_id > 1 {
+            self.initial_graph_data.clear();
         }
     }
 
@@ -4654,8 +4754,15 @@ impl Repository {
                             )
                             .await
                         }
-                        Ok(RepositoryState::Remote(_)) => {
-                            Err("Git graph is not supported for collab yet".into())
+                        Ok(RepositoryState::Remote(remote)) => {
+                            Self::remote_git_graph_data(
+                                repository.clone(),
+                                remote,
+                                log_source.clone(),
+                                log_order,
+                                cx,
+                            )
+                            .await
                         }
                         Err(e) => Err(SharedString::from(e)),
                     };
@@ -4726,35 +4833,90 @@ impl Repository {
         let graph_data_key = (log_source, log_order);
 
         while let Ok(initial_graph_commit_data) = request_rx.recv().await {
-            this.update(cx, |repository, cx| {
-                let graph_data = repository
-                    .initial_graph_data
-                    .entry(graph_data_key.clone())
-                    .and_modify(|graph_data| {
-                        for commit_data in initial_graph_commit_data {
-                            graph_data
-                                .commit_oid_to_index
-                                .insert(commit_data.sha, graph_data.commit_data.len());
-                            graph_data.commit_data.push(commit_data);
-                        }
-                        cx.emit(RepositoryEvent::GraphEvent(
-                            graph_data_key.clone(),
-                            GitGraphEvent::CountUpdated(graph_data.commit_data.len()),
-                        ));
-                    });
-
-                match &graph_data {
-                    Entry::Occupied(_) => {}
-                    Entry::Vacant(_) => {
-                        debug_panic!("This task should be dropped if data doesn't exist");
-                    }
-                }
-            })
-            .ok();
+            Self::append_initial_graph_commits(
+                &this,
+                &graph_data_key,
+                initial_graph_commit_data,
+                cx,
+            );
         }
 
         task.await?;
         Ok(())
+    }
+
+    async fn remote_git_graph_data(
+        this: WeakEntity<Self>,
+        remote: RemoteRepositoryState,
+        log_source: LogSource,
+        log_order: LogOrder,
+        cx: &mut AsyncApp,
+    ) -> Result<(), SharedString> {
+        let repository_id = this
+            .read_with(cx, |repository, _| repository.id)
+            .map_err(|error| SharedString::from(error.to_string()))?;
+        let graph_data_key = (log_source, log_order);
+        let mut loaded_commit_count = 0;
+
+        loop {
+            let response = remote
+                .client
+                .request(proto::GetInitialGraphData {
+                    project_id: remote.project_id.0,
+                    repository_id: repository_id.to_proto(),
+                    log_source: Some(log_source_to_proto(&graph_data_key.0)),
+                    log_order: log_order_to_proto(log_order),
+                    skip: loaded_commit_count as u64,
+                })
+                .await
+                .map_err(|error| SharedString::from(error.to_string()))?;
+            let commits = response
+                .commits
+                .into_iter()
+                .map(initial_graph_commit_from_proto)
+                .collect::<Result<Vec<_>>>()
+                .map_err(|error| SharedString::from(error.to_string()))?;
+
+            loaded_commit_count += commits.len();
+            Self::append_initial_graph_commits(&this, &graph_data_key, commits, cx);
+
+            if !response.has_more {
+                return Ok(());
+            }
+        }
+    }
+
+    fn append_initial_graph_commits(
+        this: &WeakEntity<Self>,
+        graph_data_key: &(LogSource, LogOrder),
+        initial_graph_commit_data: Vec<Arc<InitialGraphCommitData>>,
+        cx: &mut AsyncApp,
+    ) {
+        this.update(cx, |repository, cx| {
+            let graph_data = repository
+                .initial_graph_data
+                .entry(graph_data_key.clone())
+                .and_modify(|graph_data| {
+                    for commit_data in initial_graph_commit_data {
+                        graph_data
+                            .commit_oid_to_index
+                            .insert(commit_data.sha, graph_data.commit_data.len());
+                        graph_data.commit_data.push(commit_data);
+                    }
+                    cx.emit(RepositoryEvent::GraphEvent(
+                        graph_data_key.clone(),
+                        GitGraphEvent::CountUpdated(graph_data.commit_data.len()),
+                    ));
+                });
+
+            match &graph_data {
+                Entry::Occupied(_) => {}
+                Entry::Vacant(_) => {
+                    debug_panic!("This task should be dropped if data doesn't exist");
+                }
+            }
+        })
+        .ok();
     }
 
     pub fn fetch_commit_data(&mut self, sha: Oid, cx: &mut Context<Self>) -> &CommitDataState {
@@ -4783,12 +4945,23 @@ impl Repository {
         self.graph_commit_data_handler = GraphCommitHandlerState::Starting;
 
         let state = self.repository_state.clone();
-        let (result_tx, result_rx) = smol::channel::bounded::<(Oid, GraphCommitData)>(64);
+        let repository_id = self.id;
+        let (result_tx, result_rx) = smol::channel::bounded::<(Oid, Option<GraphCommitData>)>(64);
         let (request_tx, request_rx) = smol::channel::unbounded::<Oid>();
 
         let foreground_task = cx.spawn(async move |this, cx| {
             while let Ok((sha, commit_data)) = result_rx.recv().await {
                 let result = this.update(cx, |this, cx| {
+                    let Some(commit_data) = commit_data else {
+                        // Forget the failed request so the commit is requested again the next
+                        // time it is rendered. Not notifying here keeps a broken connection
+                        // from turning into a retry loop.
+                        if matches!(this.commit_data.get(&sha), Some(CommitDataState::Loading)) {
+                            this.commit_data.remove(&sha);
+                        }
+                        return;
+                    };
+
                     let old_value = this
                         .commit_data
                         .insert(sha, CommitDataState::Loaded(Arc::new(commit_data)));
@@ -4816,8 +4989,15 @@ impl Repository {
         cx.background_spawn(async move {
             let backend = match state.await {
                 Ok(RepositoryState::Local(LocalRepositoryState { backend, .. })) => backend,
-                Ok(RepositoryState::Remote(_)) => {
-                    log::error!("commit_data_reader not supported for remote repositories");
+                Ok(RepositoryState::Remote(remote)) => {
+                    Self::serve_remote_commit_data_requests(
+                        remote,
+                        repository_id,
+                        request_rx,
+                        result_tx,
+                        background_executor,
+                    )
+                    .await;
                     return;
                 }
                 Err(error) => {
@@ -4835,7 +5015,7 @@ impl Repository {
             };
 
             loop {
-                let timeout = background_executor.timer(std::time::Duration::from_secs(10));
+                let timeout = background_executor.timer(COMMIT_DATA_HANDLER_IDLE_TIMEOUT);
 
                 futures::select_biased! {
                     sha = futures::FutureExt::fuse(request_rx.recv()) => {
@@ -4845,7 +5025,7 @@ impl Repository {
 
                         match reader.read(sha).await {
                             Ok(commit_data) => {
-                                if result_tx.send((sha, commit_data)).await.is_err() {
+                                if result_tx.send((sha, Some(commit_data))).await.is_err() {
                                     break;
                                 }
                             }
@@ -4868,6 +5048,96 @@ impl Repository {
             _task: foreground_task,
             commit_data_request: request_tx_for_handler,
         });
+    }
+
+    async fn serve_remote_commit_data_requests(
+        remote: RemoteRepositoryState,
+        repository_id: RepositoryId,
+        request_rx: smol::channel::Receiver<Oid>,
+        result_tx: smol::channel::Sender<(Oid, Option<GraphCommitData>)>,
+        background_executor: BackgroundExecutor,
+    ) {
+        loop {
+            let timeout = background_executor.timer(COMMIT_DATA_HANDLER_IDLE_TIMEOUT);
+            let first_sha = futures::select_biased! {
+                sha = futures::FutureExt::fuse(request_rx.recv()) => {
+                    let Ok(sha) = sha else {
+                        return;
+                    };
+                    sha
+                }
+                _ = futures::FutureExt::fuse(timeout) => {
+                    return;
+                }
+            };
+
+            let mut shas = vec![first_sha];
+            while shas.len() < REMOTE_COMMIT_DATA_BATCH_SIZE
+                && let Ok(sha) = request_rx.try_recv()
+            {
+                shas.push(sha);
+            }
+
+            let response = remote
+                .client
+                .request(proto::GetCommitData {
+                    project_id: remote.project_id.0,
+                    repository_id: repository_id.to_proto(),
+                    shas: shas.iter().map(|sha| sha.to_string()).collect(),
+                })
+                .await;
+
+            let results = match response {
+                Ok(response) => response
+                    .commits
+                    .into_iter()
+                    .filter_map(|commit| {
+                        let commit_data = commit_data_from_proto(commit)
+                            .context("received invalid commit data")
+                            .log_err()?;
+                        Some((commit_data.sha, Some(commit_data)))
+                    })
+                    .collect::<Vec<_>>(),
+                Err(error) => {
+                    log::error!("failed to fetch commit data from the remote: {error:?}");
+                    shas.into_iter().map(|sha| (sha, None)).collect()
+                }
+            };
+
+            for result in results {
+                if result_tx.send(result).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn read_commit_data(
+        &self,
+        shas: Vec<Oid>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<GraphCommitData>>> {
+        let state = self.repository_state.clone();
+        cx.background_spawn(async move {
+            let backend = match state.await.map_err(|error| anyhow!(error))? {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => backend,
+                RepositoryState::Remote(_) => {
+                    bail!("commit data can only be read from a local repository")
+                }
+            };
+            let reader = backend.commit_data_reader()?;
+
+            let mut commits = Vec::with_capacity(shas.len());
+            for sha in shas {
+                match reader.read(sha).await {
+                    Ok(commit_data) => commits.push(commit_data),
+                    Err(error) => {
+                        log::error!("failed to read commit data for {sha}: {error:?}");
+                    }
+                }
+            }
+            Ok(commits)
+        })
     }
 
     fn buffer_store(&self, cx: &App) -> Option<Entity<BufferStore>> {
@@ -6939,6 +7209,115 @@ fn deserialize_blame_buffer_response(
         .collect::<HashMap<_, _>>();
 
     Some(Blame { entries, messages })
+}
+
+fn log_source_to_proto(log_source: &LogSource) -> proto::GitLogSource {
+    proto::GitLogSource {
+        source: Some(match log_source {
+            LogSource::All => proto::git_log_source::Source::All(proto::GitLogSourceAll {}),
+            LogSource::Branch(branch) => proto::git_log_source::Source::Branch(branch.to_string()),
+            LogSource::Sha(sha) => proto::git_log_source::Source::Sha(sha.to_string()),
+        }),
+    }
+}
+
+fn log_source_from_proto(log_source: proto::GitLogSource) -> Result<LogSource> {
+    match log_source
+        .source
+        .context("git log source is missing source")?
+    {
+        proto::git_log_source::Source::All(_) => Ok(LogSource::All),
+        proto::git_log_source::Source::Branch(branch) => Ok(LogSource::Branch(branch.into())),
+        proto::git_log_source::Source::Sha(sha) => Ok(LogSource::Sha(Oid::from_str(&sha)?)),
+    }
+}
+
+fn log_order_to_proto(log_order: LogOrder) -> i32 {
+    match log_order {
+        LogOrder::DateOrder => proto::get_initial_graph_data::LogOrder::DateOrder as i32,
+        LogOrder::TopoOrder => proto::get_initial_graph_data::LogOrder::TopoOrder as i32,
+        LogOrder::AuthorDateOrder => {
+            proto::get_initial_graph_data::LogOrder::AuthorDateOrder as i32
+        }
+        LogOrder::ReverseChronological => {
+            proto::get_initial_graph_data::LogOrder::ReverseChronological as i32
+        }
+    }
+}
+
+fn log_order_from_proto(log_order: proto::get_initial_graph_data::LogOrder) -> LogOrder {
+    match log_order {
+        proto::get_initial_graph_data::LogOrder::DateOrder => LogOrder::DateOrder,
+        proto::get_initial_graph_data::LogOrder::TopoOrder => LogOrder::TopoOrder,
+        proto::get_initial_graph_data::LogOrder::AuthorDateOrder => LogOrder::AuthorDateOrder,
+        proto::get_initial_graph_data::LogOrder::ReverseChronological => {
+            LogOrder::ReverseChronological
+        }
+    }
+}
+
+fn initial_graph_commit_to_proto(commit: &InitialGraphCommitData) -> proto::InitialGraphCommit {
+    proto::InitialGraphCommit {
+        sha: commit.sha.to_string(),
+        parents: commit
+            .parents
+            .iter()
+            .map(|parent| parent.to_string())
+            .collect(),
+        ref_names: commit
+            .ref_names
+            .iter()
+            .map(|ref_name| ref_name.to_string())
+            .collect(),
+    }
+}
+
+fn initial_graph_commit_from_proto(
+    commit: proto::InitialGraphCommit,
+) -> Result<Arc<InitialGraphCommitData>> {
+    Ok(Arc::new(InitialGraphCommitData {
+        sha: Oid::from_str(&commit.sha)?,
+        parents: commit
+            .parents
+            .iter()
+            .map(|parent| Oid::from_str(parent))
+            .collect::<Result<_>>()?,
+        ref_names: commit
+            .ref_names
+            .into_iter()
+            .map(SharedString::from)
+            .collect(),
+    }))
+}
+
+fn commit_data_to_proto(commit: &GraphCommitData) -> proto::CommitData {
+    proto::CommitData {
+        sha: commit.sha.to_string(),
+        parents: commit
+            .parents
+            .iter()
+            .map(|parent| parent.to_string())
+            .collect(),
+        author_name: commit.author_name.to_string(),
+        author_email: commit.author_email.to_string(),
+        commit_timestamp: commit.commit_timestamp,
+        subject: commit.subject.to_string(),
+    }
+}
+
+fn commit_data_from_proto(commit: proto::CommitData) -> Result<GraphCommitData> {
+    Ok(GraphCommitData {
+        sha: Oid::from_str(&commit.sha)?,
+        parents: commit
+            .parents
+            .iter()
+            .map(|parent| Oid::from_str(parent))
+            .collect::<Result<_>>()?,
+        author_name: SharedString::from(commit.author_name),
+        author_email: SharedString::from(commit.author_email),
+        commit_timestamp: commit.commit_timestamp,
+        subject: SharedString::from(commit.subject),
+    })
 }
 
 fn branch_to_proto(branch: &git::repository::Branch) -> proto::Branch {

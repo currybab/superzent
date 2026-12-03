@@ -7,7 +7,7 @@ use git::{
     blame::Blame,
     repository::{
         AskPassDelegate, Branch, CommitDataReader, CommitDetails, CommitOptions, CommitSummary,
-        FetchOptions, GRAPH_CHUNK_SIZE, GitRepository, GitRepositoryCheckpoint,
+        FetchOptions, GRAPH_CHUNK_SIZE, GitRepository, GitRepositoryCheckpoint, GraphCommitData,
         InitialGraphCommitData, LogOrder, LogSource, PushOptions, Remote, RepoPath, ResetMode,
         Worktree,
     },
@@ -54,6 +54,7 @@ pub struct FakeGitRepositoryState {
     pub simulated_create_worktree_error: Option<String>,
     pub refs: HashMap<String, String>,
     pub graph_commits: Vec<Arc<InitialGraphCommitData>>,
+    pub commit_data: HashMap<Oid, GraphCommitData>,
     pub worktrees: Vec<Worktree>,
     pub stash_entries: git::stash::GitStash,
 }
@@ -75,6 +76,7 @@ impl FakeGitRepositoryState {
             oids: Default::default(),
             remotes: HashMap::default(),
             graph_commits: Vec::new(),
+            commit_data: Default::default(),
             worktrees: Vec::new(),
             stash_entries: Default::default(),
         }
@@ -1028,7 +1030,20 @@ impl GitRepository for FakeGitRepository {
     }
 
     fn commit_data_reader(&self) -> Result<CommitDataReader> {
-        anyhow::bail!("commit_data_reader not supported for FakeGitRepository")
+        let fs = self.fs.clone();
+        let dot_git_path = self.dot_git_path.clone();
+        Ok(CommitDataReader::for_test(
+            self.executor.clone(),
+            move |sha| {
+                fs.with_git_state(&dot_git_path, false, |state| {
+                    state
+                        .commit_data
+                        .get(&sha)
+                        .cloned()
+                        .with_context(|| format!("commit data not found for {sha}"))
+                })?
+            },
+        ))
     }
 
     fn set_trusted(&self, trusted: bool) {
