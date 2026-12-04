@@ -2828,6 +2828,100 @@ mod tests {
         );
     }
 
+    fn diff_view_marker_row_ranges_for_excerpts(
+        excerpts: Vec<(
+            Entity<Buffer>,
+            Entity<BufferDiff>,
+            Vec<std::ops::Range<rope::Point>>,
+        )>,
+        editor: &Entity<SplittableEditor>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<(
+        buffer_diff::DiffHunkStatusKind,
+        std::ops::RangeInclusive<crate::DisplayRow>,
+    )> {
+        editor.update(cx, |editor, cx| {
+            for (buffer, diff, ranges) in excerpts {
+                let path = PathKey::for_buffer(&buffer, cx);
+                editor.set_excerpts_for_path(path, buffer, ranges, 0, diff, cx);
+            }
+        });
+        cx.run_until_parked();
+        diff_view_marker_row_ranges(editor, cx)
+    }
+
+    #[gpui::test]
+    async fn test_diff_view_marker_row_ranges_stop_at_file_headers(cx: &mut gpui::TestAppContext) {
+        use crate::DisplayRow;
+        use buffer_diff::DiffHunkStatusKind;
+        use rope::Point;
+
+        for style in [DiffViewStyle::Split, DiffViewStyle::Unified] {
+            let (editor, cx) = init_test(cx, SoftWrap::None, style).await;
+
+            // Without a trailing newline, the first file's last row is directly followed by
+            // the second file's first row, with only the second file's header in between.
+            let (first_buffer, first_diff) = buffer_with_diff("", "aaa\nbbb", cx);
+            let (second_buffer, second_diff) = buffer_with_diff("", "ccc\nddd\n", cx);
+            let first_range =
+                Point::new(0, 0)..first_buffer.read_with(cx, |buffer, _| buffer.max_point());
+            let second_range =
+                Point::new(0, 0)..second_buffer.read_with(cx, |buffer, _| buffer.max_point());
+
+            assert_eq!(
+                diff_view_marker_row_ranges_for_excerpts(
+                    vec![
+                        (first_buffer, first_diff, vec![first_range]),
+                        (second_buffer, second_diff, vec![second_range]),
+                    ],
+                    &editor,
+                    cx,
+                ),
+                vec![
+                    (DiffHunkStatusKind::Added, DisplayRow(2)..=DisplayRow(3)),
+                    (DiffHunkStatusKind::Added, DisplayRow(6)..=DisplayRow(7)),
+                ]
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_diff_view_marker_row_ranges_stop_at_excerpt_boundaries(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::DisplayRow;
+        use buffer_diff::DiffHunkStatusKind;
+        use rope::Point;
+
+        for style in [DiffViewStyle::Split, DiffViewStyle::Unified] {
+            let (editor, cx) = init_test(cx, SoftWrap::None, style).await;
+
+            // The unchanged lines between the two added hunks are left out of the excerpts, so
+            // the hunks are only separated by the excerpt boundary.
+            let (buffer, diff) =
+                buffer_with_diff("ccc\nddd\n", "aaa\nbbb\nccc\nddd\neee\nfff\n", cx);
+
+            assert_eq!(
+                diff_view_marker_row_ranges_for_excerpts(
+                    vec![(
+                        buffer,
+                        diff,
+                        vec![
+                            Point::new(0, 0)..Point::new(1, 3),
+                            Point::new(4, 0)..Point::new(5, 3),
+                        ],
+                    )],
+                    &editor,
+                    cx,
+                ),
+                vec![
+                    (DiffHunkStatusKind::Added, DisplayRow(2)..=DisplayRow(3)),
+                    (DiffHunkStatusKind::Added, DisplayRow(5)..=DisplayRow(6)),
+                ]
+            );
+        }
+    }
+
     #[gpui::test]
     async fn test_diff_view_paints_scrollbar_markers(cx: &mut gpui::TestAppContext) {
         use theme::ActiveTheme as _;

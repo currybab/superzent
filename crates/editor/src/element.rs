@@ -11705,21 +11705,36 @@ pub(crate) fn diff_view_marker_row_ranges(
                 .row_infos(MultiBufferRow(0))
                 .filter_map(|row_info| {
                     let row = row_info.multibuffer_row?;
+                    let buffer_row = (row_info.buffer_id?, row_info.buffer_row?);
                     match row_info.diff_status?.kind {
                         kind @ (DiffHunkStatusKind::Added | DiffHunkStatusKind::Deleted) => {
-                            Some((kind, row..=row))
+                            Some((kind, row..=row, buffer_row))
                         }
                         DiffHunkStatusKind::Modified => None,
                     }
                 })
-                .coalesce(|(kind, rows), (next_kind, next_rows)| {
-                    if kind == next_kind && rows.end().0 + 1 == next_rows.start().0 {
-                        Ok((kind, *rows.start()..=*next_rows.end()))
-                    } else {
-                        Err(((kind, rows), (next_kind, next_rows)))
-                    }
-                })
-                .map(move |(kind, rows)| {
+                .coalesce(
+                    |(kind, rows, buffer_row), (next_kind, next_rows, next_buffer_row)| {
+                        // File headers and excerpt separators are blocks, so rows on either
+                        // side of one are still consecutive in the multibuffer. Only their
+                        // buffer rows show that they aren't next to each other on screen.
+                        let (buffer_id, last_buffer_row) = buffer_row;
+                        let (next_buffer_id, first_buffer_row) = next_buffer_row;
+                        if kind == next_kind
+                            && rows.end().0 + 1 == next_rows.start().0
+                            && buffer_id == next_buffer_id
+                            && last_buffer_row + 1 == first_buffer_row
+                        {
+                            Ok((kind, *rows.start()..=*next_rows.end(), next_buffer_row))
+                        } else {
+                            Err((
+                                (kind, rows, buffer_row),
+                                (next_kind, next_rows, next_buffer_row),
+                            ))
+                        }
+                    },
+                )
+                .map(move |(kind, rows, _)| {
                     let start_row = MultiBufferPoint::new(rows.start().0, 0)
                         .to_display_point(snapshot)
                         .row();
