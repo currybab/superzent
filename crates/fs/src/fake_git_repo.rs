@@ -52,6 +52,7 @@ pub struct FakeGitRepositoryState {
     pub remotes: HashMap<String, String>,
     pub simulated_index_write_error_message: Option<String>,
     pub simulated_create_worktree_error: Option<String>,
+    pub simulated_commit_data_reader_error: Option<String>,
     pub refs: HashMap<String, String>,
     pub graph_commits: Vec<Arc<InitialGraphCommitData>>,
     pub commit_data: HashMap<Oid, GraphCommitData>,
@@ -71,6 +72,7 @@ impl FakeGitRepositoryState {
             branches: Default::default(),
             simulated_index_write_error_message: Default::default(),
             simulated_create_worktree_error: Default::default(),
+            simulated_commit_data_reader_error: Default::default(),
             refs: HashMap::from_iter([("HEAD".into(), "abc".into())]),
             merge_base_contents: Default::default(),
             oids: Default::default(),
@@ -1032,6 +1034,12 @@ impl GitRepository for FakeGitRepository {
     fn commit_data_reader(&self) -> Result<CommitDataReader> {
         let fs = self.fs.clone();
         let dot_git_path = self.dot_git_path.clone();
+        fs.with_git_state(&dot_git_path, false, |state| {
+            if let Some(message) = &state.simulated_commit_data_reader_error {
+                anyhow::bail!("{message}");
+            }
+            Ok(())
+        })??;
         Ok(CommitDataReader::for_test(
             self.executor.clone(),
             move |sha| {
