@@ -3505,8 +3505,7 @@ async fn check_symlink_scanner_restart(
     cx.update(|cx| {
         cx.update_global::<SettingsStore, _>(|store, cx| {
             store.update_user_settings(cx, |settings| {
-                settings.project.worktree.file_scan_exclusions =
-                    Some(vec!["**/link".to_string()]);
+                settings.project.worktree.file_scan_exclusions = Some(vec!["**/link".to_string()]);
             });
         });
     });
