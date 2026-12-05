@@ -5023,15 +5023,13 @@ impl Repository {
                             break;
                         };
 
-                        match reader.read(sha).await {
-                            Ok(commit_data) => {
-                                if result_tx.send((sha, Some(commit_data))).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Err(error) => {
-                                log::error!("failed to read commit data for {sha}: {error:?}");
-                            }
+                        let commit_data = reader
+                            .read(sha)
+                            .await
+                            .with_context(|| format!("failed to read commit data for {sha}"))
+                            .log_err();
+                        if result_tx.send((sha, commit_data)).await.is_err() {
+                            break;
                         }
                     }
                     _ = futures::FutureExt::fuse(timeout) => {
@@ -5088,16 +5086,23 @@ impl Repository {
                 .await;
 
             let results = match response {
-                Ok(response) => response
-                    .commits
-                    .into_iter()
-                    .filter_map(|commit| {
-                        let commit_data = commit_data_from_proto(commit)
-                            .context("received invalid commit data")
-                            .log_err()?;
-                        Some((commit_data.sha, Some(commit_data)))
-                    })
-                    .collect::<Vec<_>>(),
+                Ok(response) => {
+                    let mut commits = response
+                        .commits
+                        .into_iter()
+                        .filter_map(|commit| {
+                            let commit_data = commit_data_from_proto(commit)
+                                .context("received invalid commit data")
+                                .log_err()?;
+                            Some((commit_data.sha, commit_data))
+                        })
+                        .collect::<HashMap<_, _>>();
+                    // The host leaves out commits it failed to read. Those still need an
+                    // answer, or they would stay in the loading state forever.
+                    shas.into_iter()
+                        .map(|sha| (sha, commits.remove(&sha)))
+                        .collect::<Vec<_>>()
+                }
                 Err(error) => {
                     log::error!("failed to fetch commit data from the remote: {error:?}");
                     shas.into_iter().map(|sha| (sha, None)).collect()
