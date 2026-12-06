@@ -5659,6 +5659,9 @@ mod tests {
         });
 
         let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        // Element bounds are only recorded for views drawn in the latest frame, and a
+        // finished parse no longer redraws the other pane.
+        cx.update(|window, _| window.refresh());
         cx.run_until_parked();
         let selector: &'static str = Box::leak(
             crate::markdown_split_view::divider_selector(first.entity_id()).into_boxed_str(),
