@@ -66,6 +66,7 @@ pub struct MockRemoteConnection {
     options: MockConnectionOptions,
     server_channel: Arc<ChannelClient>,
     server_cx: SendableCx,
+    pub(crate) proxy_exit_code: parking_lot::Mutex<Option<i32>>,
 }
 
 /// Wrapper to pass `AsyncApp` across thread boundaries in tests.
@@ -169,6 +170,7 @@ impl MockConnection {
             options: opts.clone(),
             server_channel: server_client.clone(),
             server_cx: SendableCx::new(server_cx),
+            proxy_exit_code: Default::default(),
         });
 
         let (tx, rx) = oneshot::channel();
@@ -258,6 +260,9 @@ impl RemoteConnection for MockRemoteConnection {
         _delegate: Arc<dyn RemoteClientDelegate>,
         cx: &mut AsyncApp,
     ) -> Task<Result<i32>> {
+        if let Some(exit_code) = *self.proxy_exit_code.lock() {
+            return Task::ready(Ok(exit_code));
+        }
         let (mut server_incoming_tx, server_incoming_rx) = mpsc::unbounded::<Envelope>();
         let (server_outgoing_tx, mut server_outgoing_rx) = mpsc::unbounded::<Envelope>();
 

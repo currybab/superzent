@@ -4572,6 +4572,9 @@ impl LspStore {
                     }
                 }
             }
+            BufferStoreEvent::BufferDropped(buffer_id) => {
+                self.cleanup_buffer_lsp_data(*buffer_id);
+            }
             _ => {}
         }
     }
@@ -4785,8 +4788,7 @@ impl LspStore {
                         *refcount
                     };
                     if refcount == 0 {
-                        lsp_store.lsp_data.remove(&buffer_id);
-                        lsp_store.buffer_reload_tasks.remove(&buffer_id);
+                        lsp_store.cleanup_buffer_lsp_data(buffer_id);
                         let local = lsp_store.as_local_mut().unwrap();
                         local.registered_buffers.remove(&buffer_id);
 
@@ -13605,6 +13607,11 @@ impl LspStore {
     }
 
     /// Gets what's stored in the LSP data for the given buffer.
+    fn cleanup_buffer_lsp_data(&mut self, buffer_id: BufferId) {
+        self.lsp_data.remove(&buffer_id);
+        self.buffer_reload_tasks.remove(&buffer_id);
+    }
+
     pub fn current_lsp_data(&mut self, buffer_id: BufferId) -> Option<&mut BufferLspData> {
         self.lsp_data.get_mut(&buffer_id)
     }
