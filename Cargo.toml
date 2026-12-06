@@ -510,7 +510,7 @@ async-pipe = { git = "https://github.com/zed-industries/async-pipe-rs", rev = "8
 async-recursion = "1.0.0"
 # `unstable` is required to compile async-tar's Windows symlink support.
 async-std = { version = "1.12", features = ["unstable"] }
-async-tar = "0.6"
+async-tar = "0.7"
 async-task = "4.7"
 async-trait = "0.1"
 async-tungstenite = "0.31.0"
@@ -687,13 +687,13 @@ reqwest = { git = "https://github.com/zed-industries/reqwest.git", rev = "c15662
     "socks",
     "stream",
 ], package = "zed-reqwest", version = "0.12.15-zed" }
-resvg = { version = "0.46.0", default-features = false, features = [
+resvg = { version = "0.49", default-features = false, features = [
     "text",
     "system-fonts",
     "memmap-fonts",
     "raster-images",
 ] }
-rsa = "0.9.6"
+rsa = { version = "0.10", default-features = false, features = ["encoding", "getrandom", "pkcs1v15", "std"] }
 runtimelib = { version = "1.4.0", default-features = false, features = [
     "async-dispatcher-runtime", "aws-lc-rs"
 ] }
@@ -785,12 +785,12 @@ unicode-width = "0.2"
 unindent = "0.2.0"
 url = "2.2"
 urlencoding = "2.1.2"
-usvg = { version = "0.46.0", default-features = false }
+usvg = { version = "0.49", default-features = false, features = ["svgz"] }
 uuid = { version = "1.1.2", features = ["v4", "v5", "v7", "serde"] }
 walkdir = "2.5"
 wasm-encoder = "0.221"
 wasmparser = "0.221"
-wasmtime = { version = "36.0.17", default-features = false, features = [
+wasmtime = { version = "36.0.24", default-features = false, features = [
     "async",
     "demangle",
     "runtime",
@@ -799,7 +799,7 @@ wasmtime = { version = "36.0.17", default-features = false, features = [
     "incremental-cache",
     "parallel-compilation",
 ] }
-wasmtime-wasi = "36.0.17"
+wasmtime-wasi = "36.0.24"
 wax = "0.7"
 which = "6.0.0"
 wasm-bindgen = "0.2.113"

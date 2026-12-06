@@ -26,6 +26,7 @@ accepted = [
     "OpenSSL",
     "Zlib",
     "BSL-1.0",
+    "CDLA-Permissive-2.0",
 ]
 
 [procinfo.clarify]
