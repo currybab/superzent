@@ -1666,3 +1666,84 @@ mod stash_tests {
         );
     }
 }
+
+mod commit_data_tests {
+    use fs::FakeFs;
+    use git::{Oid, repository::GraphCommitData};
+    use gpui::TestAppContext;
+    use project::git_store::CommitDataState;
+    use serde_json::json;
+    use settings::SettingsStore;
+    use util::path;
+
+    use crate::Project;
+
+    fn init_test(cx: &mut TestAppContext) {
+        zlog::init_test();
+
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_commit_data_is_requested_again_after_failed_read(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "a.txt": "hello",
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        cx.executor().run_until_parked();
+
+        let repository = project.read_with(cx, |project, cx| {
+            project.repositories(cx).values().next().unwrap().clone()
+        });
+        let commit = GraphCommitData {
+            sha: Oid::from_bytes(&[7; 20]).unwrap(),
+            parents: Default::default(),
+            author_name: "Ada".into(),
+            author_email: "ada@example.com".into(),
+            commit_timestamp: 1_700_000_000,
+            subject: "Initial commit".into(),
+        };
+
+        repository.update(cx, |repository, cx| {
+            assert!(matches!(
+                repository.fetch_commit_data(commit.sha, cx),
+                CommitDataState::Loading
+            ));
+        });
+        cx.executor().run_until_parked();
+
+        // No git event, so that only a new request can load the commit.
+        fs.with_git_state(path!("/project/.git").as_ref(), false, |state| {
+            state.commit_data.insert(commit.sha, commit.clone());
+        })
+        .unwrap();
+
+        repository.update(cx, |repository, cx| {
+            assert!(matches!(
+                repository.fetch_commit_data(commit.sha, cx),
+                CommitDataState::Loading
+            ));
+        });
+        cx.executor().run_until_parked();
+
+        repository.update(cx, |repository, cx| {
+            let CommitDataState::Loaded(loaded) = repository.fetch_commit_data(commit.sha, cx)
+            else {
+                panic!("commit data was not requested again after a failed read");
+            };
+            assert_eq!(loaded.sha, commit.sha);
+            assert_eq!(loaded.subject, commit.subject);
+        });
+    }
+}

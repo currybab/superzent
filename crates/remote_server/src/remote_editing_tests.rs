@@ -2138,6 +2138,122 @@ async fn test_remote_git_commit_data(cx: &mut TestAppContext, server_cx: &mut Te
             CommitDataState::Loading
         ));
     });
+    cx.run_until_parked();
+
+    let recovered_commit = GraphCommitData {
+        sha: missing_sha,
+        parents: [graph_commit_sha(0)].into_iter().collect(),
+        author_name: "Linus".into(),
+        author_email: "linus@example.com".into(),
+        commit_timestamp: 1_700_000_200,
+        subject: "Third commit".into(),
+    };
+    // No git event, so that only a new request can load the commit.
+    fs.with_git_state(dot_git, false, |state| {
+        state
+            .commit_data
+            .insert(missing_sha, recovered_commit.clone());
+    })
+    .unwrap();
+
+    repository.update(cx, |repository, cx| {
+        assert!(matches!(
+            repository.fetch_commit_data(missing_sha, cx),
+            CommitDataState::Loading
+        ));
+    });
+    cx.run_until_parked();
+
+    repository.update(cx, |repository, cx| {
+        let CommitDataState::Loaded(loaded) = repository.fetch_commit_data(missing_sha, cx) else {
+            panic!("commit data left out of an earlier response was not requested again");
+        };
+        assert_eq!(loaded.sha, recovered_commit.sha);
+        assert_eq!(loaded.parents, recovered_commit.parents);
+        assert_eq!(loaded.subject, recovered_commit.subject);
+
+        for expected in &commit_data {
+            assert!(matches!(
+                repository.fetch_commit_data(expected.sha, cx),
+                CommitDataState::Loaded(_)
+            ));
+        }
+    });
+}
+
+#[gpui::test]
+async fn test_remote_git_commit_data_retries_after_request_failure(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code"),
+        json!({
+            "project1": {
+                ".git": {},
+                "README.md": "# project 1",
+            },
+        }),
+    )
+    .await;
+
+    let dot_git = Path::new(path!("/code/project1/.git"));
+    let commit = GraphCommitData {
+        sha: graph_commit_sha(0),
+        parents: Default::default(),
+        author_name: "Ada".into(),
+        author_email: "ada@example.com".into(),
+        commit_timestamp: 1_700_000_000,
+        subject: "Initial commit".into(),
+    };
+    fs.set_branch_name(dot_git, Some("main"));
+    fs.set_commit_data(dot_git, [commit.clone()]);
+    fs.with_git_state(dot_git, false, |state| {
+        state.simulated_commit_data_reader_error = Some("simulated reader failure".into());
+    })
+    .unwrap();
+
+    let (project, _headless_project) = init_test(&fs, cx, server_cx).await;
+    let (_worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project1"), true, cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    let repository = project.update(cx, |project, cx| project.active_repository(cx).unwrap());
+
+    repository.update(cx, |repository, cx| {
+        assert!(matches!(
+            repository.fetch_commit_data(commit.sha, cx),
+            CommitDataState::Loading
+        ));
+    });
+    cx.run_until_parked();
+
+    fs.with_git_state(dot_git, false, |state| {
+        state.simulated_commit_data_reader_error = None;
+    })
+    .unwrap();
+
+    repository.update(cx, |repository, cx| {
+        assert!(matches!(
+            repository.fetch_commit_data(commit.sha, cx),
+            CommitDataState::Loading
+        ));
+    });
+    cx.run_until_parked();
+
+    repository.update(cx, |repository, cx| {
+        let CommitDataState::Loaded(loaded) = repository.fetch_commit_data(commit.sha, cx) else {
+            panic!("commit data was not requested again after a failed request");
+        };
+        assert_eq!(loaded.sha, commit.sha);
+        assert_eq!(loaded.author_name, commit.author_name);
+        assert_eq!(loaded.subject, commit.subject);
+    });
 }
 
 #[gpui::test]
