@@ -20,7 +20,8 @@ tags:
 ## Where this sync stopped
 
 - The fork's merge-base with upstream is still `be3a5e2c06` (2026-03-18). Fixes are ported by cherry-picking; upstream is never merged.
-- This sync triaged every upstream commit up to **`f16f9652ec` (2026-10-09)**. Start the next sync from there: `git log f16f9652ec..upstream/main`.
+- This sync triaged every upstream commit up to **`f16f9652ec` (2026-10-09)**.
+- A later sync continued from there through `c486b4eb19` (2026-12-05). It is recorded in [the December sync](zed-upstream-sync-2026-12.md), which is where the next sync starts. The pending list at the end of this document is still open.
 - Ported in two PRs:
   - `port/security-deps` (#56) updated wasmtime 36.0.17, cap-std, async-tar 0.6, rustls, and others with published advisories.
   - `port/october-crash-fixes` added 137 upstream PRs: crashes, hangs, data loss, and editor/project/git correctness.
