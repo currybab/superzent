@@ -1,7 +1,7 @@
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use anyhow::Result;
 use client::proto;
-use fancy_regex::{Captures, Regex, RegexBuilder};
+use fancy_regex::{Captures, Expander, Regex, RegexBuilder};
 use gpui::Entity;
 use itertools::Itertools as _;
 use language::{Buffer, BufferSnapshot, CharKind};
@@ -71,6 +71,9 @@ pub enum SearchQuery {
     Regex {
         regex: Regex,
         replacement: Option<String>,
+        /// `replacement` with escape sequences resolved and capture references delimited, ready
+        /// for `Regex::replace`. Only set for queries that are not `escaped`.
+        replacement_template: Option<String>,
         multiline: bool,
         whole_word: bool,
         case_sensitive: bool,
@@ -252,6 +255,7 @@ impl SearchQuery {
         Ok(Self::Regex {
             regex,
             replacement: None,
+            replacement_template: None,
             multiline,
             whole_word,
             case_sensitive,
@@ -353,19 +357,22 @@ impl SearchQuery {
     }
 
     pub fn with_replacement(mut self, new_replacement: String) -> Self {
-        match self {
-            Self::Text {
-                ref mut replacement,
-                ..
-            }
-            | Self::Regex {
-                ref mut replacement,
+        match &mut self {
+            Self::Text { replacement, .. } => *replacement = Some(new_replacement),
+            Self::Regex {
+                regex,
+                replacement,
+                replacement_template,
+                escaped,
                 ..
             } => {
+                // Prepared here rather than in `replacement_for`, which runs for every hit.
+                *replacement_template =
+                    (!*escaped).then(|| prepare_replacement_template(regex, &new_replacement));
                 *replacement = Some(new_replacement);
-                self
             }
         }
+        self
     }
 
     pub fn to_proto(&self) -> proto::SearchQuery {
@@ -467,26 +474,14 @@ impl SearchQuery {
 
             SearchQuery::Regex {
                 regex,
-                replacement: Some(replacement),
+                replacement_template: Some(replacement),
                 escaped: false,
                 ..
-            } => {
-                static TEXT_REPLACEMENT_SPECIAL_CHARACTERS_REGEX: LazyLock<Regex> =
-                    LazyLock::new(|| Regex::new(r"\\\\|\\n|\\t").unwrap());
-                let replacement = TEXT_REPLACEMENT_SPECIAL_CHARACTERS_REGEX.replace_all(
-                    replacement,
-                    |c: &Captures| match c.get(0).unwrap().as_str() {
-                        r"\\" => "\\",
-                        r"\n" => "\n",
-                        r"\t" => "\t",
-                        x => unreachable!("Unexpected escape sequence: {}", x),
-                    },
-                );
-                Some(regex.replace(text, replacement))
-            }
+            } => Some(regex.replace(text, replacement.as_str())),
 
             SearchQuery::Regex {
-                replacement: None, ..
+                replacement_template: None,
+                ..
             } => None,
         }
     }
@@ -741,6 +736,73 @@ impl SearchQuery {
     }
 }
 
+/// Resolves the escape sequences supported in replacements and delimits capture references, so
+/// that `Regex::replace` can use the result for every hit as is.
+fn prepare_replacement_template(regex: &Regex, replacement: &str) -> String {
+    static TEXT_REPLACEMENT_SPECIAL_CHARACTERS_REGEX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\\\\|\\n|\\t").unwrap());
+    let replacement =
+        TEXT_REPLACEMENT_SPECIAL_CHARACTERS_REGEX.replace_all(replacement, |c: &Captures| match c
+            .get(0)
+            .unwrap()
+            .as_str()
+        {
+            r"\\" => "\\",
+            r"\n" => "\n",
+            r"\t" => "\t",
+            x => unreachable!("Unexpected escape sequence: {}", x),
+        });
+    delimit_capture_references(regex, &replacement).into_owned()
+}
+
+/// `fancy_regex` reads an unbraced capture reference up to the first character that is neither a
+/// Unicode alphanumeric nor `_`, so `$1ème` refers to a group named `1ème` and expands to nothing.
+/// Unless such a group exists, end the reference before its first non-ASCII character by rewriting
+/// it as `${1}ème`. Every other reference is left for `fancy_regex` to interpret.
+fn delimit_capture_references<'a>(regex: &Regex, replacement: &'a str) -> Cow<'a, str> {
+    let mut delimited = String::new();
+    let mut copied_len = 0;
+    let mut search_start = 0;
+    while let Some(offset) = replacement[search_start..].find('$') {
+        let name_start = search_start + offset + 1;
+        let rest = &replacement[name_start..];
+        if rest.starts_with('$') {
+            search_start = name_start + 1;
+            continue;
+        }
+        let name_len = rest
+            .find(|character: char| !(character.is_alphanumeric() || character == '_'))
+            .unwrap_or(rest.len());
+        let name_end = name_start + name_len;
+        search_start = name_end;
+        let name = &rest[..name_len];
+        let ascii_len = name
+            .find(|character: char| !character.is_ascii())
+            .unwrap_or(name_len);
+        if ascii_len == 0 || ascii_len == name_len {
+            continue;
+        }
+        // `Expander::check` looks up a single name, whereas `Regex::capture_names` lists every
+        // group. It allocates an error when the name is missing, so this must not run per hit.
+        let reference = &replacement[name_start - 1..name_end];
+        if Expander::default().check(reference, regex).is_ok() {
+            continue;
+        }
+        let ascii_end = name_start + ascii_len;
+        delimited.push_str(&replacement[copied_len..name_start]);
+        delimited.push('{');
+        delimited.push_str(&replacement[name_start..ascii_end]);
+        delimited.push('}');
+        copied_len = ascii_end;
+    }
+    if delimited.is_empty() {
+        Cow::Borrowed(replacement)
+    } else {
+        delimited.push_str(&replacement[copied_len..]);
+        Cow::Owned(delimited)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -779,5 +841,86 @@ mod tests {
         .unwrap();
 
         assert_eq!(query.search_str("a1 b2\nc3 d4"), vec![1..2, 7..8]);
+    }
+
+    fn regex_query(pattern: &str, replacement: &str) -> SearchQuery {
+        SearchQuery::regex(
+            pattern,
+            false,
+            true,
+            false,
+            false,
+            PathMatcher::default(),
+            PathMatcher::default(),
+            false,
+            None,
+        )
+        .unwrap()
+        .with_replacement(replacement.to_string())
+    }
+
+    fn replace_first_hit(pattern: &str, replacement: &str, line: &str) -> Option<String> {
+        let query = regex_query(pattern, replacement);
+        let hit = query.search_str(line).into_iter().next()?;
+        query
+            .replacement_for(&line[hit])
+            .map(|replacement| replacement.into_owned())
+    }
+
+    #[test]
+    fn test_replacement_for_capture_reference_followed_by_non_ascii_text() {
+        assert_eq!(
+            replace_first_hit(r"(\d+)e", "$1ème", "2e étage").as_deref(),
+            Some("2ème")
+        );
+        assert_eq!(
+            replace_first_hit(r"(\d+)e", "${1}ème", "2e étage").as_deref(),
+            Some("2ème")
+        );
+        assert_eq!(
+            replace_first_hit(r"(?<number>\d+)e", "$numberème", "2e étage").as_deref(),
+            Some("2ème")
+        );
+        assert_eq!(
+            replace_first_hit(r"(\d+)번", "$1번째", "3번 줄").as_deref(),
+            Some("3번째")
+        );
+    }
+
+    #[test]
+    fn test_with_replacement_prepares_the_replacement_again() {
+        let query = regex_query(r"(\d+)e", "$1ème");
+        assert_eq!(query.replacement(), Some("$1ème"));
+        assert_eq!(query.replacement_for("2e").as_deref(), Some("2ème"));
+
+        let query = query.with_replacement(r"$1è\t".to_string());
+        assert_eq!(query.replacement(), Some(r"$1è\t"));
+        assert_eq!(query.replacement_for("2e").as_deref(), Some("2è\t"));
+    }
+
+    #[test]
+    fn test_replacement_for_keeps_other_capture_reference_syntax() {
+        for (pattern, replacement, line, expected) in [
+            // Braced references look up a group by name before trying it as an index.
+            (r"(?<2>a)b", "${2}", "ab", "a"),
+            (r"(?<02>a)(b)", "${02}", "ab", "a"),
+            // Braces around anything but a name are literal text.
+            (r"(a)", "${x:-default}", "a", "${x:-default}"),
+            (r"(a)", "${${${", "a", "${${${"),
+            (r"(a)", "$$1ème", "a", "$1ème"),
+            // An unbraced reference that names an existing group is used whole.
+            (r"(?<1ème>a)(b)", "$1ème", "ab", "a"),
+            (r"(?<aé>x)?(y)", "[$aé]", "y", "[]"),
+            (r"(?<数>\d+)", "$数", "12", "12"),
+            // ASCII word characters still extend an unbraced reference.
+            (r"old_(\w+)", "$1_old", "old_name", ""),
+            (r"old_(\w+)", "${1}_old", "old_name", "name_old"),
+        ] {
+            assert_eq!(
+                replace_first_hit(pattern, replacement, line).as_deref(),
+                Some(expected),
+                "replacing {pattern:?} with {replacement:?} in {line:?}"
+            );
+        }
     }
 }

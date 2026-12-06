@@ -31882,6 +31882,24 @@ fn assert_hunk_revert(
     assert_eq!(actual_hunk_statuses_before, expected_hunk_statuses_before);
 }
 
+#[gpui::test]
+async fn test_disabled_diagnostics_ignore_severity_changes(cx: &mut TestAppContext) {
+    use project::project_settings::DiagnosticSeverity;
+
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+
+    cx.update_editor(|editor, _, cx| {
+        assert_ne!(editor.diagnostics_max_severity, DiagnosticSeverity::Off);
+
+        editor.disable_diagnostics(cx);
+        assert_eq!(editor.diagnostics_max_severity, DiagnosticSeverity::Off);
+
+        editor.set_max_diagnostics_severity(DiagnosticSeverity::Hint, cx);
+        assert_eq!(editor.diagnostics_max_severity, DiagnosticSeverity::Off);
+    });
+}
+
 #[gpui::test(iterations = 10)]
 async fn test_pulling_diagnostics(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
