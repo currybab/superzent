@@ -135,6 +135,7 @@ pub struct MarkdownStyle {
     pub prevent_mouse_interaction: bool,
     pub table_columns_min_size: bool,
     pub soft_break_as_hard_break: bool,
+    pub rounded_images: bool,
 }
 
 impl Default for MarkdownStyle {
@@ -164,6 +165,7 @@ impl Default for MarkdownStyle {
             prevent_mouse_interaction: false,
             table_columns_min_size: false,
             soft_break_as_hard_break: false,
+            rounded_images: true,
         }
     }
 }
@@ -381,6 +383,10 @@ impl MarkdownStyle {
         });
 
         self.heading_border_color = Some(colors.border_variant);
+
+        // The preview should match how GitHub and browsers render images, which
+        // keep their own corners (e.g. shields.io badges).
+        self.rounded_images = false;
 
         self
     }
@@ -1473,6 +1479,36 @@ impl ParsedMarkdown {
         &self.root_block_starts
     }
 
+    /// The source offset of the first block that renders anything. Leading blank lines and
+    /// HTML blocks that render nothing (such as a comment) come before it, so this is the
+    /// block that sits at the top of the rendered markdown.
+    fn first_rendered_block_start(&self) -> usize {
+        let mut in_empty_html_block = false;
+        for (range, event) in self.events.iter() {
+            match event {
+                MarkdownEvent::RootStart | MarkdownEvent::RootEnd(_) => {}
+                MarkdownEvent::Start(MarkdownTag::HtmlBlock) => {
+                    in_empty_html_block = match self.html_blocks.get(&range.start) {
+                        Some(block) => block.children.is_empty(),
+                        None => {
+                            let html = self.source[range.clone()].trim();
+                            html.starts_with("<!--") && html.ends_with("-->")
+                        }
+                    };
+                    if !in_empty_html_block {
+                        return range.start;
+                    }
+                }
+                MarkdownEvent::End(MarkdownTagEnd::HtmlBlock) if in_empty_html_block => {
+                    in_empty_html_block = false;
+                }
+                _ if in_empty_html_block => {}
+                _ => return range.start,
+            }
+        }
+        0
+    }
+
     fn non_rendered_source_ranges(&self) -> Vec<Range<usize>> {
         let mut ranges = Vec::new();
         let mut active_link = None;
@@ -1950,7 +1986,7 @@ impl MarkdownElement {
                     .id(("markdown-image", range.start))
                     .min_w_0()
                     .max_w_full()
-                    .rounded_md()
+                    .when(self.style.rounded_images, |this| this.rounded_md())
                     .mr_1()
                     .mb_1()
                     .when_some(height, |this, height| this.h(height))
@@ -2592,6 +2628,7 @@ impl Element for MarkdownElement {
                 markdown.mermaid_state.clone(),
             )
         };
+        builder.first_block_start = parsed_markdown.first_rendered_block_start();
         let markdown_end = if let Some(last) = parsed_markdown.events.last() {
             last.0.end
         } else {
@@ -2909,7 +2946,6 @@ impl Element for MarkdownElement {
                         }),
                         MarkdownTag::Strong => builder.push_text_style(TextStyleRefinement {
                             font_weight: Some(FontWeight::BOLD),
-                            color: Some(cx.theme().colors().text),
                             ..Default::default()
                         }),
                         MarkdownTag::Strikethrough => {
@@ -3721,6 +3757,8 @@ struct MarkdownElementBuilder {
     rendered_image_links: Vec<RenderedImageLink>,
     rendered_footnote_refs: Vec<RenderedFootnoteRef>,
     current_source_index: usize,
+    /// The source offset of the first rendered block, whose top margin is removed.
+    first_block_start: usize,
     html_comment: bool,
     rendered_footnote_separator: bool,
     base_text_style: TextStyle,
@@ -3840,6 +3878,7 @@ impl MarkdownElementBuilder {
             rendered_image_links: Vec::new(),
             rendered_footnote_refs: Vec::new(),
             current_source_index: 0,
+            first_block_start: 0,
             html_comment: false,
             rendered_footnote_separator: false,
             base_text_style,
@@ -3891,7 +3930,7 @@ impl MarkdownElementBuilder {
         let mut div = div.into();
         self.flush_text();
 
-        if range.start == 0 {
+        if range.start == self.first_block_start {
             // Remove the top margin on the first element.
             div.style().refine(&StyleRefinement {
                 margin: gpui::EdgesRefinement {
@@ -5050,8 +5089,27 @@ impl RenderedText {
             if source_index > line.source_end {
                 continue;
             }
-            let line_source_start = line.source_mappings.first().unwrap().source_index;
-            return line_source_start..line.source_end;
+
+            // A `RenderedLine` is a whole block, so its text can span several
+            // lines, as in a code block or a paragraph with hard breaks. The
+            // clicked line is therefore bounded by the nearest newline on each
+            // side of the rendered index.
+            //
+            // A source index can map into the middle of a rendered character,
+            // because rendered text can differ from its source, hence the
+            // `floor_char_boundary`.
+            let text = line.layout.text();
+            let rendered_index =
+                text.floor_char_boundary(line.rendered_index_for_source_index(source_index));
+            let start = text[..rendered_index]
+                .rfind('\n')
+                .map_or(0, |newline| newline + 1);
+            let end = text[rendered_index..]
+                .find('\n')
+                .map_or(text.len(), |newline| rendered_index + newline);
+
+            return line.source_index_for_rendered_index(start)
+                ..line.source_index_for_exclusive_rendered_end(end);
         }
 
         source_index..source_index
@@ -6380,6 +6438,23 @@ mod tests {
         let line_range = rendered.surrounding_line_range(37); // Simulate click at end of third line with multi-byte chars
         let selected_text = rendered.text_for_range(line_range);
         assert_eq!(selected_text, "Third lineεζ");
+
+        // Test clicking a line within a code block selects only that line,
+        // respecting the newline characters, and not the whole code block
+        // range.
+        let rendered = render_markdown("```\nfirst\nsecond\nthird\n```", cx);
+        let line_range_a = rendered.surrounding_line_range(6);
+        let line_range_b = rendered.surrounding_line_range(12);
+        let line_range_c = rendered.surrounding_line_range(19);
+        assert_eq!(rendered.text_for_range(line_range_a), "first");
+        assert_eq!(rendered.text_for_range(line_range_b), "second");
+        assert_eq!(rendered.text_for_range(line_range_c), "third");
+
+        // Test clicking after a hard break selects only that line, and not the
+        // whole paragraph.
+        let rendered = render_markdown("first\\\nsecond", cx);
+        let line_range = rendered.surrounding_line_range(10);
+        assert_eq!(rendered.text_for_range(line_range), "second");
     }
 
     #[gpui::test]
@@ -6977,6 +7052,38 @@ mod tests {
             assert!(
                 image.size.height < px(10.),
                 "image in {source:?} should scale down proportionally: image {image:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn test_first_rendered_block_has_no_top_margin(cx: &mut TestAppContext) {
+        let mut heading_top = |source: &'static str| {
+            let mut cx = render_image_layout(source, cx);
+            let selectors = image_selectors(source);
+            let [image] = selectors.as_slice() else {
+                panic!("expected one image, found {}", selectors.len());
+            };
+            cx.debug_bounds(image)
+                .expect("image should be rendered")
+                .top()
+        };
+
+        // Leading blank lines and comments render nothing, so the heading after them is the
+        // first rendered block. Its top margin would otherwise collapse through the empty
+        // blocks before it and push everything below it down.
+        let expected = heading_top("# ![](icon.png)");
+        for source in [
+            "\n# ![](icon.png)",
+            "<!-- comment -->\n\n# ![](icon.png)",
+            "<!--\nmulti-line\ncomment\n-->\n\n# ![](icon.png)",
+            "<!-- one -->\n<!-- two -->\n\n# ![](icon.png)",
+            "[zed]: https://zed.dev\n\n# ![](icon.png)",
+        ] {
+            assert_eq!(
+                heading_top(source),
+                expected,
+                "heading in {source:?} should sit at the top like it does without the leading content"
             );
         }
     }
