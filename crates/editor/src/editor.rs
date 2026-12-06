@@ -14052,11 +14052,11 @@ impl Editor {
         let mut clipboard_selections = Vec::with_capacity(selections.len());
         {
             let max_point = buffer.max_point();
+            let line_mode = self.selections.line_mode();
             let mut is_first = true;
             let mut prev_selection_was_entire_line = false;
             for selection in &mut selections {
-                let is_entire_line =
-                    (selection.is_empty() && cut_no_selection_line) || self.selections.line_mode();
+                let is_entire_line = (selection.is_empty() && cut_no_selection_line) || line_mode;
                 if is_entire_line {
                     selection.start = Point::new(selection.start.row, 0);
                     if !selection.is_empty() && selection.end.column == 0 {
@@ -14066,22 +14066,47 @@ impl Editor {
                     }
                     selection.goal = SelectionGoal::None;
                 }
+
+                // Determine whether we're cutting the last line of a buffer,
+                // and should expand the selection's start to include the
+                // previous row's newline.
+                // Line mode is skipped because it it would expand the start
+                // back to column zero of the previous row and delete that row's
+                // text too.
+                let cut_preceding_newline = is_entire_line
+                    && !line_mode
+                    && selection.start.row == max_point.row
+                    && selection.start.row > 0;
+
                 if is_first {
                     is_first = false;
                 } else if !prev_selection_was_entire_line {
                     text += "\n";
                 }
                 prev_selection_was_entire_line = is_entire_line;
-                let mut len = 0;
-                for chunk in buffer.text_for_range(selection.start..selection.end) {
+                let clipboard_range = selection.range();
+                let clipboard_start = text.len();
+                for chunk in buffer.text_for_range(clipboard_range.clone()) {
                     text.push_str(chunk);
-                    len += chunk.len();
+                }
+
+                // When dealing with the last line of the buffer, which does not
+                // have a trailing newline, the only way to actually cut a line
+                // is to expand the selection's start to include the previous
+                // row's newline.
+                // Since it doesn't include a trailing newline, we also make
+                // sure to push one.
+                if cut_preceding_newline {
+                    text.push('\n');
+                    let previous_row = selection.start.row - 1;
+                    selection.start =
+                        Point::new(previous_row, buffer.line_len(MultiBufferRow(previous_row)));
                 }
 
                 clipboard_selections.push(ClipboardSelection::for_buffer(
-                    len,
+                    text.len() - clipboard_start,
                     is_entire_line,
-                    selection.range(),
+                    clipboard_range,
                     &buffer,
                     self.project.as_ref(),
                     cx,
@@ -18462,6 +18487,19 @@ impl Editor {
         self.go_to_definition_of_kind(GotoDefinitionKind::Type, true, window, cx)
     }
 
+    fn definition_query_offset(&self, cx: &mut Context<Self>) -> MultiBufferOffset {
+        let snapshot = self.display_snapshot(cx);
+        let selection = self.selections.newest::<MultiBufferOffset>(&snapshot);
+        let head = selection.head();
+        if selection.is_empty() || selection.reversed {
+            return head;
+        }
+        match snapshot.buffer_snapshot().reversed_chars_at(head).next() {
+            Some(last_selected) => head - last_selected.len_utf8(),
+            None => head,
+        }
+    }
+
     fn go_to_definition_of_kind(
         &mut self,
         kind: GotoDefinitionKind,
@@ -18472,10 +18510,7 @@ impl Editor {
         let Some(provider) = self.semantics_provider.clone() else {
             return Task::ready(Ok(Navigated::No));
         };
-        let head = self
-            .selections
-            .newest::<MultiBufferOffset>(&self.display_snapshot(cx))
-            .head();
+        let head = self.definition_query_offset(cx);
         let buffer = self.buffer.read(cx);
         let Some((buffer, head)) = buffer.text_anchor_for_position(head, cx) else {
             return Task::ready(Ok(Navigated::No));

@@ -8703,6 +8703,57 @@ async fn test_hard_wrap(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_cut_last_line(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorTestContext::new(cx).await;
+
+    // The buffer ends with a newline, so the cursor is on its final, empty line.
+    cx.set_state("one\ntwo\nˇ");
+    cx.update_editor(|editor, window, cx| editor.cut(&Cut, window, cx));
+    cx.assert_editor_state("one\ntwoˇ");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("\n".to_string())
+    );
+
+    // Only one trailing empty line is removed per cut.
+    cx.set_state("one\n\nˇ");
+    cx.update_editor(|editor, window, cx| editor.cut(&Cut, window, cx));
+    cx.assert_editor_state("one\nˇ");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("\n".to_string())
+    );
+
+    // A last line with only spaces is a whole line too: the preceding
+    // newline is removed, consistent with non-last whitespace lines.
+    cx.set_state("one\ntwo\n   ˇ");
+    cx.update_editor(|editor, window, cx| editor.cut(&Cut, window, cx));
+    cx.assert_editor_state("one\ntwoˇ");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("   \n".to_string())
+    );
+
+    // A last line with text is also a whole line: the preceding newline
+    // is removed, consistent with non-last lines.
+    cx.set_state("one\ntwo\nthreeˇ");
+    cx.update_editor(|editor, window, cx| editor.cut(&Cut, window, cx));
+    cx.assert_editor_state("one\ntwoˇ");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("three\n".to_string())
+    );
+
+    // A buffer containing only an empty line has no preceding newline to cut.
+    cx.set_state("ˇ");
+    cx.update_editor(|editor, window, cx| editor.cut(&Cut, window, cx));
+    cx.assert_editor_state("ˇ");
+    assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), None);
+}
+
+#[gpui::test]
 async fn test_cut_line_ends(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
@@ -15751,28 +15802,28 @@ async fn test_strip_whitespace_and_format_via_lsp(cx: &mut TestAppContext) {
     cx.lsp
         .set_request_handler::<lsp::request::Formatting, _, _>({
             move |_, _| {
+                assert_eq!(
+                    buffer_changes.lock().get(1..),
+                    Some(
+                        [
+                            (
+                                lsp::Range::new(lsp::Position::new(0, 3), lsp::Position::new(0, 4)),
+                                String::new(),
+                            ),
+                            (
+                                lsp::Range::new(lsp::Position::new(2, 5), lsp::Position::new(2, 6)),
+                                String::new(),
+                            ),
+                            (
+                                lsp::Range::new(lsp::Position::new(3, 4), lsp::Position::new(3, 4)),
+                                language::LineEnding::default().as_str().to_owned(),
+                            ),
+                        ]
+                        .as_slice(),
+                    ),
+                );
                 // Insert blank lines between each line of the buffer.
                 async move {
-                    // TODO: this assertion is not reliably true. Currently nothing guarantees that we deliver
-                    // DidChangedTextDocument to the LSP before sending the formatting request.
-                    // assert_eq!(
-                    //     &buffer_changes.lock()[1..],
-                    //     &[
-                    //         (
-                    //             lsp::Range::new(lsp::Position::new(0, 3), lsp::Position::new(0, 4)),
-                    //             "".into()
-                    //         ),
-                    //         (
-                    //             lsp::Range::new(lsp::Position::new(2, 5), lsp::Position::new(2, 6)),
-                    //             "".into()
-                    //         ),
-                    //         (
-                    //             lsp::Range::new(lsp::Position::new(3, 4), lsp::Position::new(3, 4)),
-                    //             "\n".into()
-                    //         ),
-                    //     ]
-                    // );
-
                     Ok(Some(vec![
                         lsp::TextEdit {
                             range: lsp::Range::new(
@@ -26742,6 +26793,50 @@ async fn test_find_all_references_with_reversed_server_range(cx: &mut TestAppCon
             "the reversed range's rows should be excerpted, got: {references_text:?}"
         );
     });
+}
+
+#[gpui::test]
+async fn test_goto_definition_queries_symbol_under_selection(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            definition_provider: Some(lsp::OneOf::Left(true)),
+            ..lsp::ServerCapabilities::default()
+        },
+        cx,
+    )
+    .await;
+
+    let cases = [
+        ("fn f() { ˇfirst + second; }", 9),
+        ("fn f() { «firstˇ» + second; }", 13),
+        ("fn f() { «ˇfirst» + second; }", 9),
+        ("fn f() { «first + sˇ»econd; }", 17),
+        ("fn f() { «ˇfirst + s»econd; }", 9),
+    ];
+    for (state, expected_column) in cases {
+        cx.set_state(state);
+        let expected_position = lsp::Position::new(0, expected_column);
+        let mut definition_requests = cx
+            .lsp
+            .set_request_handler::<lsp::request::GotoDefinition, _, _>(
+                move |params, _| async move {
+                    assert_eq!(
+                        params.text_document_position_params.position, expected_position,
+                        "wrong query position for {state:?}"
+                    );
+                    Ok(None)
+                },
+            );
+
+        cx.update_editor(|editor, window, cx| editor.go_to_definition(&GoToDefinition, window, cx))
+            .await
+            .expect("go to definition failed");
+        definition_requests
+            .next()
+            .await
+            .expect("go to definition should query the server");
+    }
 }
 
 #[gpui::test]
