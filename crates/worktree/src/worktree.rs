@@ -2841,6 +2841,16 @@ impl BackgroundScannerState {
 
     fn reuse_entry_id(&mut self, entry: &mut Entry) {
         if let Some(mtime) = entry.mtime {
+            let existing_entry = self.snapshot.entry_for_path(&entry.path);
+
+            // An excluded symlink can share this inode without representing a rename
+            if let Some(existing_entry) = existing_entry
+                && existing_entry.inode == entry.inode
+            {
+                entry.id = existing_entry.id;
+                return;
+            }
+
             // If an entry with the same inode was removed from the worktree during this scan,
             // then it *might* represent the same file or directory. But the OS might also have
             // re-used the inode for a completely different file or directory.
@@ -2852,7 +2862,7 @@ impl BackgroundScannerState {
                 if removed_entry.mtime == Some(mtime) || removed_entry.path == entry.path {
                     entry.id = removed_entry.id;
                 }
-            } else if let Some(existing_entry) = self.snapshot.entry_for_path(&entry.path) {
+            } else if let Some(existing_entry) = existing_entry {
                 entry.id = existing_entry.id;
             }
         }
@@ -2864,6 +2874,15 @@ impl BackgroundScannerState {
         path: &RelPath,
         metadata: &fs::Metadata,
     ) -> ProjectEntryId {
+        let existing_entry = self.snapshot.entry_for_path(path);
+
+        // An excluded symlink can share this inode without representing a rename
+        if let Some(existing_entry) = existing_entry
+            && existing_entry.inode == metadata.inode
+        {
+            return existing_entry.id;
+        }
+
         // If an entry with the same inode was removed from the worktree during this scan,
         // then it *might* represent the same file or directory. But the OS might also have
         // re-used the inode for a completely different file or directory.
@@ -2875,7 +2894,7 @@ impl BackgroundScannerState {
             if removed_entry.mtime == Some(metadata.mtime) || *removed_entry.path == *path {
                 return removed_entry.id;
             }
-        } else if let Some(existing_entry) = self.snapshot.entry_for_path(path) {
+        } else if let Some(existing_entry) = existing_entry {
             return existing_entry.id;
         }
         ProjectEntryId::new(next_entry_id)
@@ -3170,6 +3189,7 @@ async fn build_gitignore(abs_path: &Path, fs: &dyn Fs) -> Result<Gitignore> {
 }
 
 async fn build_gitignore_with_root(abs_path: &Path, root: &Path, fs: &dyn Fs) -> Result<Gitignore> {
+    anyhow::ensure!(fs.is_file(abs_path).await, "{abs_path:?} is not a file");
     let contents = fs
         .load(abs_path)
         .await
@@ -6179,10 +6199,12 @@ async fn discover_git_paths(dot_git_abs_path: &Arc<Path>, fs: &dyn Fs) -> (Arc<P
     let mut repository_dir_abs_path = dot_git_abs_path.clone();
     let mut common_dir_abs_path = dot_git_abs_path.clone();
 
-    if let Some(path) = fs
-        .load(dot_git_abs_path)
-        .await
-        .ok()
+    let gitfile = if fs.is_file(dot_git_abs_path).await {
+        fs.load(dot_git_abs_path).await.ok()
+    } else {
+        None
+    };
+    if let Some(path) = gitfile
         .as_ref()
         .and_then(|contents| parse_gitfile(contents).log_err())
     {
@@ -6194,7 +6216,9 @@ async fn discover_git_paths(dot_git_abs_path: &Arc<Path>, fs: &dyn Fs) -> (Arc<P
             repository_dir_abs_path = Path::new(&path).into();
             common_dir_abs_path = repository_dir_abs_path.clone();
 
-            if let Some(commondir_contents) = fs.load(&path.join("commondir")).await.ok()
+            let commondir_abs_path = path.join("commondir");
+            if fs.is_file(&commondir_abs_path).await
+                && let Some(commondir_contents) = fs.load(&commondir_abs_path).await.ok()
                 && let Some(commondir_path) = fs
                     .canonicalize(&path.join(commondir_contents.trim()))
                     .await

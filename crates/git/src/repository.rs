@@ -1488,7 +1488,13 @@ impl GitRepository for RealGitRepository {
     fn merge_message(&self) -> BoxFuture<'_, Option<String>> {
         let path = self.path().join("MERGE_MSG");
         self.executor
-            .spawn(async move { std::fs::read_to_string(&path).ok() })
+            .spawn(async move {
+                if path.is_file() {
+                    std::fs::read_to_string(&path).ok()
+                } else {
+                    None
+                }
+            })
             .boxed()
     }
 
