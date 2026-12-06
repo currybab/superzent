@@ -3,6 +3,7 @@ use editor::Editor;
 use fuzzy_nucleo::StringMatchCandidate;
 
 use collections::HashSet;
+use git::normalize_branch_name;
 use git::repository::Branch;
 use gpui::http_client::Url;
 use gpui::{
@@ -404,13 +405,6 @@ enum PickerState {
     CreateRemote(SharedString),
     /// When we set a new branch to create
     NewBranch,
-}
-
-// Git branch names can't contain whitespace, so we replace spaces with dashes,
-// but we need to first trim because a branch name can't start or end with a
-// dash.
-fn normalize_branch_name(query: &str) -> String {
-    query.trim().replace(' ', "-")
 }
 
 impl BranchListDelegate {
@@ -1843,13 +1837,6 @@ mod tests {
                 })
             });
         }
-    }
-
-    #[test]
-    fn test_normalize_branch_name() {
-        assert_eq!(normalize_branch_name(" branch-name "), "branch-name");
-        assert_eq!(normalize_branch_name("branch name"), "branch-name");
-        assert_eq!(normalize_branch_name("  branch  name  "), "branch--name");
     }
 
     #[gpui::test]

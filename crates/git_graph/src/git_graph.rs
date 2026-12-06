@@ -845,6 +845,7 @@ pub struct GitGraph {
     horizontal_scroll_offset: Pixels,
     graph_viewport_width: Pixels,
     selected_entry_idx: Option<usize>,
+    selected_commit_sha: Option<Oid>,
     hovered_entry_idx: Option<usize>,
     graph_canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     log_source: LogSource,
@@ -901,8 +902,8 @@ impl GitGraph {
                 // todo(git_graph): Make this selectable from UI so we don't have to always use active repository
                 if this.selected_repo_id != *changed_repo_id {
                     this.selected_repo_id = *changed_repo_id;
-                    this.graph_data.clear();
-                    cx.notify();
+                    this.clear_selection();
+                    this.invalidate_state(cx);
                 }
             }
             _ => {}
@@ -944,6 +945,7 @@ impl GitGraph {
             horizontal_scroll_offset: px(0.),
             graph_viewport_width: px(88.),
             selected_entry_idx: None,
+            selected_commit_sha: None,
             hovered_entry_idx: None,
             graph_canvas_bounds: Rc::new(Cell::new(None)),
             selected_commit_diff: None,
@@ -960,6 +962,32 @@ impl GitGraph {
         this
     }
 
+    fn invalidate_state(&mut self, cx: &mut Context<Self>) {
+        if self.pending_select_sha.is_none() {
+            self.pending_select_sha = self.selected_commit_sha;
+        }
+        self.selected_entry_idx = None;
+        self.hovered_entry_idx = None;
+        self.graph_data.clear();
+        cx.notify();
+    }
+
+    fn clear_selection(&mut self) {
+        self.pending_select_sha = None;
+        self.selected_entry_idx = None;
+        self.selected_commit_sha = None;
+        self.selected_commit_diff = None;
+        self.selected_commit_diff_stats = None;
+        self._commit_diff_task = None;
+    }
+
+    fn pending_selection_not_found(&mut self) {
+        self.pending_select_sha = None;
+        if self.selected_entry_idx.is_none() {
+            self.clear_selection();
+        }
+    }
+
     fn on_repository_event(
         &mut self,
         repository: Entity<Repository>,
@@ -972,15 +1000,15 @@ impl GitGraph {
             {
                 match event {
                     GitGraphEvent::FullyLoaded => {
-                        if let Some(pending_sha_index) =
-                            self.pending_select_sha.take().and_then(|oid| {
-                                repository
-                                    .read(cx)
-                                    .get_graph_data(source.clone(), *order)
-                                    .and_then(|data| data.commit_oid_to_index.get(&oid).copied())
-                            })
-                        {
-                            self.select_entry(pending_sha_index, cx);
+                        if let Some(oid) = self.pending_select_sha {
+                            let pending_sha_index = repository
+                                .read(cx)
+                                .get_graph_data(source.clone(), *order)
+                                .and_then(|data| data.commit_oid_to_index.get(&oid).copied());
+                            match pending_sha_index {
+                                Some(index) => self.select_entry(index, cx),
+                                None => self.pending_selection_not_found(),
+                            }
                         }
                     }
                     GitGraphEvent::LoadingError => {
@@ -1010,14 +1038,13 @@ impl GitGraph {
                                 });
 
                                 if !is_loading && pending_sha_index.is_none() {
-                                    self.pending_select_sha.take();
+                                    self.pending_selection_not_found();
                                 }
 
                                 pending_sha_index
                             })
                         {
                             self.select_entry(pending_selection_index, cx);
-                            self.pending_select_sha.take();
                         }
 
                         cx.notify();
@@ -1025,13 +1052,11 @@ impl GitGraph {
                 }
             }
             RepositoryEvent::BranchChanged => {
-                self.pending_select_sha = None;
                 // Only invalidate if we scanned atleast once,
                 // meaning we are not inside the initial repo loading state
                 // NOTE: this fixes an loading performance regression
                 if repository.read(cx).scan_id > 1 {
-                    self.graph_data.clear();
-                    cx.notify();
+                    self.invalidate_state(cx);
                 }
             }
             RepositoryEvent::GraphEvent(_, _) => {}
@@ -1165,9 +1190,7 @@ impl GitGraph {
     }
 
     fn cancel(&mut self, _: &Cancel, _window: &mut Window, cx: &mut Context<Self>) {
-        self.selected_entry_idx = None;
-        self.selected_commit_diff = None;
-        self.selected_commit_diff_stats = None;
+        self.clear_selection();
         cx.notify();
     }
 
@@ -1205,15 +1228,17 @@ impl GitGraph {
     }
 
     fn select_entry(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.pending_select_sha = None;
         if self.selected_entry_idx == Some(idx) {
             return;
         }
 
+        let Some(commit) = self.graph_data.commits.get(idx) else {
+            return;
+        };
+        let sha = commit.data.sha;
+
         self.selected_entry_idx = Some(idx);
-        self.selected_commit_diff = None;
-        self.selected_commit_diff_stats = None;
-        self.changed_files_scroll_handle
-            .scroll_to_item(0, ScrollStrategy::Top);
         self.table_interaction_state.update(cx, |state, cx| {
             state
                 .scroll_handle
@@ -1221,17 +1246,23 @@ impl GitGraph {
             cx.notify();
         });
 
-        let Some(commit) = self.graph_data.commits.get(idx) else {
+        // The same commit selected again after a refresh keeps its loaded details.
+        if self.selected_commit_sha == Some(sha) {
+            cx.notify();
             return;
-        };
+        }
 
-        let sha = commit.data.sha.to_string();
+        self.selected_commit_sha = Some(sha);
+        self.selected_commit_diff = None;
+        self.selected_commit_diff_stats = None;
+        self.changed_files_scroll_handle
+            .scroll_to_item(0, ScrollStrategy::Top);
 
         let Some(repository) = self.get_selected_repository(cx) else {
             return;
         };
 
-        let diff_receiver = repository.update(cx, |repo, _| repo.load_commit_diff(sha));
+        let diff_receiver = repository.update(cx, |repo, _| repo.load_commit_diff(sha.to_string()));
 
         self._commit_diff_task = Some(cx.spawn(async move |this, cx| {
             if let Ok(Ok(diff)) = diff_receiver.await {
@@ -1438,10 +1469,7 @@ impl GitGraph {
                             IconButton::new("close-detail", IconName::Close)
                                 .icon_size(IconSize::Small)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.selected_entry_idx = None;
-                                    this.selected_commit_diff = None;
-                                    this.selected_commit_diff_stats = None;
-                                    this._commit_diff_task = None;
+                                    this.clear_selection();
                                     cx.notify();
                                 })),
                         ),
@@ -3196,6 +3224,99 @@ mod tests {
             commit_count_after,
             "initial_graph_data should remain populated after events emitted by initial repository scan"
         );
+    }
+
+    #[gpui::test]
+    async fn test_selected_commit_follows_its_sha_across_graph_refresh(cx: &mut TestAppContext) {
+        init_test_with_theme(cx);
+
+        fn linear_history(newest_first: &[Oid]) -> Vec<Arc<InitialGraphCommitData>> {
+            newest_first
+                .iter()
+                .enumerate()
+                .map(|(index, sha)| {
+                    Arc::new(InitialGraphCommitData {
+                        sha: *sha,
+                        parents: newest_first.get(index + 1).copied().into_iter().collect(),
+                        ref_names: if index == 0 {
+                            vec!["HEAD".into(), "refs/heads/main".into()]
+                        } else {
+                            Vec::new()
+                        },
+                    })
+                })
+                .collect()
+        }
+        let test_oid = |byte: u8| Oid::from_bytes(&[byte; 20]).expect("test oid should be valid");
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({
+                ".git": {},
+                "file.txt": "content",
+            }),
+        )
+        .await;
+        let dot_git = Path::new("/project/.git");
+        let [oldest, middle, newest, added] = [1, 2, 3, 4].map(test_oid);
+        fs.set_graph_commits(dot_git, linear_history(&[newest, middle, oldest]));
+        fs.with_git_state(dot_git, true, |state| {
+            state.refs.insert("HEAD".into(), newest.to_string());
+        })
+        .expect("fake repository should exist");
+
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace_weak =
+            multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
+        let git_graph = cx.new_window_entity(|window, cx| {
+            GitGraph::new(project.clone(), workspace_weak, window, cx)
+        });
+        cx.run_until_parked();
+
+        let selected_sha = |cx: &mut gpui::VisualTestContext| {
+            git_graph.read_with(&*cx, |graph, _| {
+                graph
+                    .selected_entry_idx
+                    .and_then(|index| graph.graph_data.commits.get(index))
+                    .map(|commit| commit.data.sha)
+            })
+        };
+        git_graph.update(&mut *cx, |graph, cx| {
+            assert_eq!(graph.graph_data.commits.len(), 3);
+            graph.select_entry(1, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(selected_sha(&mut *cx), Some(middle));
+
+        // A new commit puts a row above the selected one.
+        fs.set_graph_commits(dot_git, linear_history(&[added, newest, middle, oldest]));
+        fs.with_git_state(dot_git, true, |state| {
+            state.refs.insert("HEAD".into(), added.to_string());
+        })
+        .expect("fake repository should exist");
+        project
+            .update(&mut *cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+        git_graph.update_in(&mut *cx, |this, window, cx| {
+            this.render(window, cx);
+        });
+        cx.run_until_parked();
+
+        git_graph.read_with(&*cx, |graph, _| {
+            assert_eq!(graph.graph_data.commits.len(), 4);
+            assert_eq!(graph.selected_entry_idx, Some(2));
+            assert_eq!(graph.hovered_entry_idx, None);
+        });
+        assert_eq!(selected_sha(&mut *cx), Some(middle));
     }
 
     #[gpui::test]
