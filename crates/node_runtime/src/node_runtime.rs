@@ -861,8 +861,13 @@ pub async fn read_package_executable(
         Some(Bin::Path(path)) => path,
         Some(Bin::Named(bins)) => {
             let unscoped_name = name.rsplit('/').next().unwrap_or(name);
-            let path = if bins.len() == 1 {
-                bins.values().next()
+            // As `npm exec` does, take the executable when every entry is an
+            // alias of the same file, and the one named like the package
+            // otherwise.
+            let mut paths = bins.values();
+            let first_path = paths.next();
+            let path = if paths.all(|path| Some(path) == first_path) {
+                first_path
             } else {
                 bins.get(unscoped_name)
             };
@@ -1174,6 +1179,11 @@ mod tests {
             "renamed",
             r#"{ "bin": { "something-else": "bin/run.js" } }"#,
         )?;
+        write_package_json(
+            &node_modules,
+            "aliased",
+            r#"{ "bin": { "one": "dist/cli.js", "two": "dist/cli.js" } }"#,
+        )?;
         write_package_json(&node_modules, "library", r#"{ "version": "1.0.0" }"#)?;
         write_package_json(
             &node_modules,
@@ -1193,6 +1203,10 @@ mod tests {
             assert_eq!(
                 read_package_executable(node_modules.clone(), "renamed").await?,
                 node_modules.join("renamed").join("bin/run.js")
+            );
+            assert_eq!(
+                read_package_executable(node_modules.clone(), "aliased").await?,
+                node_modules.join("aliased").join("dist/cli.js")
             );
             assert!(
                 read_package_executable(node_modules.clone(), "library")

@@ -1465,19 +1465,21 @@ fn npm_package_name(package_spec: &str) -> &str {
     }
 }
 
-/// Whether the executable of an npm package has to be started with Node. A
+/// Whether the executable of an npm package has to be passed to Node. A
 /// package's `bin` entry can also be a script for another interpreter or a
-/// native binary, and those have to be started directly.
+/// native binary, and those are started directly.
+///
+/// A script with a shebang is started directly as well where the system reads
+/// shebangs. That keeps its interpreter and the options the shebang gives it,
+/// the way `npm exec` runs it. Windows does not read shebangs, so a Node script
+/// is passed to Node there.
 fn runs_with_node(executable: &Path, contents: &[u8]) -> bool {
     if let Some(rest) = contents.strip_prefix(b"#!") {
         let line_end = rest
             .iter()
             .position(|byte| *byte == b'\n')
             .unwrap_or(rest.len());
-        let interpreter = String::from_utf8_lossy(&rest[..line_end]);
-        return interpreter
-            .split(|character: char| character == '/' || character.is_whitespace())
-            .any(|part| part == "node");
+        return cfg!(windows) && shebang_names_node(&rest[..line_end]);
     }
 
     matches!(
@@ -1486,6 +1488,12 @@ fn runs_with_node(executable: &Path, contents: &[u8]) -> bool {
             .and_then(|extension| extension.to_str()),
         Some("js" | "mjs" | "cjs")
     )
+}
+
+fn shebang_names_node(shebang: &[u8]) -> bool {
+    String::from_utf8_lossy(shebang)
+        .split_whitespace()
+        .any(|argument| argument.rsplit('/').next() == Some("node"))
 }
 
 struct LocalCustomAgent {
@@ -1797,7 +1805,7 @@ impl settings::Settings for AllAgentServersSettings {
 
 #[cfg(test)]
 mod tests {
-    use super::{npm_package_name, runs_with_node};
+    use super::{npm_package_name, runs_with_node, shebang_names_node};
     use std::path::Path;
 
     #[test]
@@ -1815,34 +1823,45 @@ mod tests {
         assert_eq!(npm_package_name("agent-package"), "agent-package");
     }
     #[test]
+    fn test_shebang_names_node() {
+        assert!(shebang_names_node(b"/usr/bin/env node"));
+        assert!(shebang_names_node(b"/usr/local/bin/node"));
+        assert!(shebang_names_node(
+            b"/usr/bin/env -S node --conditions=agent"
+        ));
+        assert!(!shebang_names_node(b"/bin/sh"));
+        assert!(!shebang_names_node(b"/usr/bin/env bun"));
+        assert!(!shebang_names_node(b"/usr/bin/env nodejs-wrapper"));
+    }
+
+    #[test]
     fn test_runs_with_node() {
         let script = Path::new("/agents/node_modules/agent/dist/index.js");
-        assert!(runs_with_node(
-            script,
-            b"#!/usr/bin/env node\nimport './main.js';\n"
-        ));
-        assert!(runs_with_node(script, b"#!/usr/local/bin/node\n"));
-        assert!(runs_with_node(
-            script,
-            b"#!/usr/bin/env -S node --no-warnings\n"
-        ));
+        let binary = Path::new("/agents/node_modules/agent/bin/agent");
+
+        // Without a shebang, only JavaScript files are passed to Node.
         assert!(runs_with_node(script, b"import './main.js';\n"));
         assert!(runs_with_node(
             Path::new("/agents/node_modules/agent/dist/index.mjs"),
             b"export {};\n"
         ));
-
-        // Another interpreter, even when the file is named like JavaScript.
-        assert!(!runs_with_node(script, b"#!/bin/sh\nexec agent \"$@\"\n"));
-        assert!(!runs_with_node(script, b"#!/usr/bin/env bun\n"));
         assert!(!runs_with_node(
-            Path::new("/agents/node_modules/agent/bin/agent"),
-            b"#!/usr/bin/env nodejs-wrapper\n"
-        ));
-        // A native binary.
-        assert!(!runs_with_node(
-            Path::new("/agents/node_modules/agent/bin/agent"),
+            binary,
             &[0xcf, 0xfa, 0xed, 0xfe, 0x07, 0x00]
         ));
+
+        // A script for another interpreter is never passed to Node, even when
+        // the file is named like JavaScript.
+        assert!(!runs_with_node(script, b"#!/bin/sh\nexec agent \"$@\"\n"));
+        assert!(!runs_with_node(script, b"#!/usr/bin/env bun\n"));
+
+        // A Node script with a shebang is started directly where the system
+        // reads shebangs, which keeps options such as `--conditions`.
+        let node_script = b"#!/usr/bin/env -S node --conditions=agent\nimport './main.js';\n";
+        assert_eq!(runs_with_node(script, node_script), cfg!(windows));
+        assert_eq!(
+            runs_with_node(script, b"#!/usr/bin/env node\n"),
+            cfg!(windows)
+        );
     }
 }
