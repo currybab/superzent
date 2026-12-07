@@ -474,6 +474,74 @@ async fn test_symlinks_pointing_outside(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_renaming_subdir_under_symlinked_root_keeps_children(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        "/target",
+        json!({
+            "file1.txt": "",
+            "file2.log": "",
+            "subdir-a": {
+                "config.ini": "",
+            },
+            "subdir-b": {
+                "nested": {
+                    "note.md": "",
+                },
+            },
+        }),
+    )
+    .await;
+    fs.create_symlink("/link".as_ref(), "/target".into())
+        .await
+        .unwrap();
+
+    let tree = Worktree::local(
+        Path::new("/link"),
+        true,
+        fs.clone(),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+
+    fs.rename(
+        Path::new("/link/subdir-a"),
+        Path::new("/link/subdir-aa"),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+
+    cx.executor().run_until_parked();
+
+    tree.read_with(cx, |tree, _| {
+        assert_eq!(
+            tree.entries(true, 0)
+                .map(|entry| entry.path.as_ref())
+                .collect::<Vec<_>>(),
+            vec![
+                rel_path(""),
+                rel_path("file1.txt"),
+                rel_path("file2.log"),
+                rel_path("subdir-aa"),
+                rel_path("subdir-aa/config.ini"),
+                rel_path("subdir-b"),
+                rel_path("subdir-b/nested"),
+                rel_path("subdir-b/nested/note.md"),
+            ]
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_symlinked_dir_inside_project(cx: &mut TestAppContext) {
     init_test(cx);
     let fs = FakeFs::new(cx.background_executor.clone());
@@ -3170,6 +3238,159 @@ async fn test_repo_exclude_anchored_pattern(executor: BackgroundExecutor, cx: &m
     });
 }
 
+#[gpui::test]
+async fn test_repo_exclude_applies_within_nested_repos(
+    executor: BackgroundExecutor,
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(executor);
+    let project_dir = Path::new(path!("/project"));
+
+    // Mirrors the layout used by tools that keep working copies of the
+    // repository inside the repository itself: a bare clone in
+    // `.scratch/clones` and a linked worktree of that clone in
+    // `.scratch/worktrees`, both hidden via the outer repository's
+    // `.git/info/exclude` rather than a `.gitignore`.
+    fs.insert_tree(
+        project_dir,
+        json!({
+            ".git": {
+                "info": {
+                    "exclude": "/.scratch/worktrees/\n/.scratch/clones/\n"
+                }
+            },
+            "src": {
+                "main.rs": "fn main() {}",
+            },
+            ".scratch": {
+                "clones": {
+                    "abc": {
+                        "project.git": {
+                            "HEAD": "ref: refs/heads/main",
+                            "worktrees": {
+                                "project": {
+                                    "HEAD": "ref: refs/heads/feature",
+                                    "commondir": "../..",
+                                }
+                            }
+                        }
+                    }
+                },
+                "worktrees": {
+                    "abc": {
+                        "project": {
+                            ".git": "gitdir: ../../../clones/abc/project.git/worktrees/project",
+                            "src": {
+                                "main.rs": "fn main() {}",
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+
+    let worktree = Worktree::local(
+        project_dir,
+        true,
+        fs.clone(),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    worktree
+        .update(cx, |worktree, _| {
+            worktree.as_local().unwrap().scan_complete()
+        })
+        .await;
+    cx.run_until_parked();
+
+    // After the initial scan, both excluded directories are ignored.
+    worktree.update(cx, |worktree, _cx| {
+        check_worktree_entries(
+            worktree,
+            &[],
+            &[".scratch/clones", ".scratch/worktrees"],
+            &["src/main.rs"],
+            &[],
+        );
+    });
+
+    // Load a file within the excluded nested repository, as happens when a
+    // search that includes ignored files runs or when the file is opened.
+    worktree
+        .update(cx, |worktree, _| {
+            worktree.as_local().unwrap().refresh_entries_for_paths(vec![
+                rel_path(".scratch/worktrees/abc/project/src/main.rs").into(),
+            ])
+        })
+        .recv()
+        .await;
+    cx.run_until_parked();
+
+    // The nested repository's own `.git` must not cause the outer
+    // repository's `info/exclude` rules to be dropped.
+    worktree.update(cx, |worktree, _cx| {
+        check_worktree_entries(
+            worktree,
+            &[],
+            &[
+                ".scratch/worktrees/abc",
+                ".scratch/worktrees/abc/project",
+                ".scratch/worktrees/abc/project/src",
+                ".scratch/worktrees/abc/project/src/main.rs",
+            ],
+            &["src/main.rs"],
+            &[],
+        );
+    });
+
+    // A file written inside the loaded nested repository (e.g. by a tool
+    // working in the clone) must also be ignored.
+    fs.save(
+        path!("/project/.scratch/worktrees/abc/project/src/generated.rs").as_ref(),
+        &"fn generated() {}".into(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    cx.run_until_parked();
+
+    worktree.update(cx, |worktree, _cx| {
+        check_worktree_entries(
+            worktree,
+            &[],
+            &[".scratch/worktrees/abc/project/src/generated.rs"],
+            &[],
+            &[],
+        );
+    });
+
+    // Nothing under the excluded directories is visible to a traversal that
+    // skips ignored entries, which is what project search uses.
+    worktree.update(cx, |worktree, _cx| {
+        let unignored_entries = worktree
+            .entries(false, 0)
+            .filter(|entry| {
+                entry.path.starts_with(rel_path(".scratch"))
+                    && entry.path.as_ref() != rel_path(".scratch")
+            })
+            .map(|entry| entry.path.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            unignored_entries,
+            Vec::<Arc<RelPath>>::new(),
+            "entries under the excluded .scratch directories leaked into the unignored traversal",
+        );
+    });
+}
+
 #[track_caller]
 fn check_worktree_entries(
     tree: &Worktree,
@@ -3305,6 +3526,10 @@ async fn test_noisy_dot_git_events_do_not_emit_git_repo_update(cx: &mut TestAppC
         path!("/repo/.git/refs/heads/branch.new"),
         path!("/repo/.git/refs/heads/branch.tmp"),
         path!("/repo/.git/index"),
+        // A ref can share its name with a metadata file that is skipped at
+        // the top of the git directory.
+        path!("/repo/.git/refs/heads/FETCH_HEAD"),
+        path!("/repo/.git/refs/remotes/origin/COMMIT_EDITMSG"),
     ];
     for path in rescan_paths {
         let count_before = repo_update_count.get();
@@ -3315,6 +3540,97 @@ async fn test_noisy_dot_git_events_do_not_emit_git_repo_update(cx: &mut TestAppC
             "event for {path} should emit UpdatedGitRepositories"
         );
     }
+}
+
+#[gpui::test]
+async fn test_linked_worktree_skipped_git_events_do_not_emit_git_repo_update(
+    cx: &mut TestAppContext,
+) {
+    // In a linked worktree, git writes files such as `COMMIT_EDITMSG` under the
+    // main repository's `.git/worktrees/<name>/`. Those events must be ignored
+    // the same way they are for the main worktree.
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        path!("/main_repo"),
+        json!({
+            ".git": {
+                "HEAD": "ref: refs/heads/main",
+                "worktrees": {
+                    "feature": {
+                        "HEAD": "ref: refs/heads/feature",
+                        "commondir": "../..",
+                    }
+                }
+            },
+            "file.txt": "content",
+        }),
+    )
+    .await;
+    fs.insert_tree(
+        path!("/linked_worktree"),
+        json!({
+            ".git": "gitdir: ../main_repo/.git/worktrees/feature",
+            "file.txt": "content",
+        }),
+    )
+    .await;
+
+    let tree = Worktree::local(
+        path!("/linked_worktree").as_ref(),
+        true,
+        fs.clone(),
+        Arc::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    tree.update(cx, |tree, _| tree.as_local().unwrap().scan_complete())
+        .await;
+    cx.run_until_parked();
+
+    let repo_update_count: std::rc::Rc<std::cell::Cell<usize>> =
+        std::rc::Rc::new(std::cell::Cell::new(0));
+    tree.update(cx, {
+        let repo_update_count = repo_update_count.clone();
+        |_, cx| {
+            cx.subscribe(&cx.entity(), move |_, _, event, _| {
+                if matches!(event, Event::UpdatedGitRepositories(_)) {
+                    repo_update_count.set(repo_update_count.get() + 1);
+                }
+            })
+            .detach();
+        }
+    });
+
+    let skipped_paths = [
+        path!("/main_repo/.git/worktrees/feature/index.lock"),
+        path!("/main_repo/.git/worktrees/feature/COMMIT_EDITMSG"),
+        path!("/main_repo/.git/worktrees/feature/FETCH_HEAD"),
+        path!("/main_repo/.git/worktrees/feature/ORIG_HEAD"),
+    ];
+    for path in skipped_paths {
+        fs.emit_fs_event(path, Some(fs::PathEventKind::Changed));
+        cx.run_until_parked();
+        assert_eq!(
+            repo_update_count.get(),
+            0,
+            "event for {path} should not emit UpdatedGitRepositories"
+        );
+    }
+
+    fs.emit_fs_event(
+        path!("/main_repo/.git/worktrees/feature/HEAD"),
+        Some(fs::PathEventKind::Changed),
+    );
+    cx.run_until_parked();
+    assert!(
+        repo_update_count.get() > 0,
+        "event for the linked worktree HEAD should emit UpdatedGitRepositories"
+    );
 }
 
 #[gpui::test]

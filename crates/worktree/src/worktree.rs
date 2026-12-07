@@ -21,7 +21,8 @@ use fuzzy::CharBag;
 use git::{
     BISECT_LOG, COMMIT_MESSAGE, DOT_GIT, FETCH_HEAD, FSMONITOR_DAEMON, GC_PID, GITIGNORE,
     HOOKS_DIR, INFO_DIR, LFS_DIR, LOGS_DIR, LOGS_REF_STASH, OBJECTS_DIR, ORIG_HEAD,
-    REBASE_APPLY_DIR, REBASE_MERGE_DIR, REPO_EXCLUDE, SEQUENCER_DIR, status::GitSummary,
+    REBASE_APPLY_DIR, REBASE_MERGE_DIR, REPO_EXCLUDE, SEQUENCER_DIR, WORKTREES_DIR,
+    status::GitSummary,
 };
 use gpui::{
     App, AppContext as _, AsyncApp, BackgroundExecutor, Context, Entity, EventEmitter, Priority,
@@ -2642,6 +2643,7 @@ impl LocalSnapshot {
         fs: &dyn Fs,
     ) -> IgnoreStack {
         let mut new_ignores = Vec::new();
+        let mut repo_excludes = Vec::new();
         let mut repo_root = None;
         for (index, ancestor) in abs_path.ancestors().enumerate() {
             if index > 0 {
@@ -2650,6 +2652,13 @@ impl LocalSnapshot {
                 } else {
                     new_ignores.push((ancestor, None));
                 }
+            }
+
+            // Collect the `info/exclude` rules of every containing repository, not just
+            // the innermost one: a nested repository's files are still governed by the
+            // exclude rules of the outer repository that contains it.
+            if let Some((repo_exclude, _)) = self.repo_exclude_by_work_dir_abs_path.get(ancestor) {
+                repo_excludes.push(repo_exclude.clone());
             }
 
             if repo_root.is_none() {
@@ -2666,11 +2675,8 @@ impl LocalSnapshot {
             IgnoreStack::none()
         };
 
-        if let Some((repo_exclude, _)) = repo_root
-            .as_ref()
-            .and_then(|abs_path| self.repo_exclude_by_work_dir_abs_path.get(abs_path))
-        {
-            ignore_stack = ignore_stack.append(IgnoreKind::RepoExclude, repo_exclude.clone());
+        for repo_exclude in repo_excludes.into_iter().rev() {
+            ignore_stack = ignore_stack.append(IgnoreKind::RepoExclude, repo_exclude);
         }
         ignore_stack.repo_root = repo_root;
         let mut ancestor_ignore_stack = ignore_stack.clone();
@@ -3162,6 +3168,21 @@ impl BackgroundScannerState {
 
         log::trace!("inserting new local git repository");
         Ok(local_repository)
+    }
+}
+
+/// Returns the file name of a path inside a git directory when the file is
+/// per-worktree metadata: directly in the git directory, or in a linked
+/// worktree's `worktrees/<name>/`. Anywhere else the same name can be a ref.
+fn git_metadata_file_name(path_in_git_dir: &Path) -> Option<&OsStr> {
+    let mut components = path_in_git_dir.components();
+    let first = components.next()?.as_os_str();
+    match (components.next(), components.next(), components.next()) {
+        (None, ..) => Some(first),
+        (Some(_), Some(file_name), None) if first == OsStr::new(WORKTREES_DIR) => {
+            Some(file_name.as_os_str())
+        }
+        _ => None,
     }
 }
 
@@ -4245,11 +4266,12 @@ impl BackgroundScanner {
                 }
 
                 if let Some((dot_git_abs_path, path_in_git_dir)) = dot_git_paths {
-                    if skipped_file_names_in_dot_git
-                        .iter()
-                        .any(|skipped| OsStr::new(skipped) == path_in_git_dir.as_path().as_os_str())
-                        || (path_in_git_dir.starts_with(LOGS_DIR)
-                            && path_in_git_dir != Path::new(LOGS_REF_STASH))
+                    if git_metadata_file_name(&path_in_git_dir).is_some_and(|file_name| {
+                        skipped_file_names_in_dot_git
+                            .iter()
+                            .any(|skipped| file_name == OsStr::new(skipped))
+                    }) || (path_in_git_dir.starts_with(LOGS_DIR)
+                        && path_in_git_dir != Path::new(LOGS_REF_STASH))
                         || (path_in_git_dir.starts_with(INFO_DIR)
                             && path_in_git_dir != Path::new(REPO_EXCLUDE))
                         || skipped_dirs_in_dot_git.iter().any(|skipped_git_subdir| {
@@ -4275,6 +4297,10 @@ impl BackgroundScanner {
                 }
 
                 let relative_path = if let Ok(path) = abs_path.strip_prefix(&root_canonical_path)
+                    && let Ok(path) = RelPath::new(path, PathStyle::local())
+                {
+                    path
+                } else if let Ok(path) = abs_path.strip_prefix(&root_path)
                     && let Ok(path) = RelPath::new(path, PathStyle::local())
                 {
                     path
