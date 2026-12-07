@@ -6307,7 +6307,6 @@ mod tests {
                 .render_single_frame(
                     br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>"#,
                     1.0,
-                    true,
                 )
                 .expect("test svg should render")
         })
@@ -6937,7 +6936,7 @@ mod tests {
         let render_svg = |svg: &'static [u8], cx: &mut TestAppContext| {
             cx.update(|cx| {
                 cx.svg_renderer()
-                    .render_single_frame(svg, 1.0, true)
+                    .render_single_frame(svg, 1.0)
                     .expect("test svg should render")
             })
         };

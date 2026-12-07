@@ -227,7 +227,7 @@ impl CachedMermaidDiagram {
                         let tree = Arc::new(tree);
                         let scale = contents.scale as f32 / 100.0 * zoom;
                         let image = svg_renderer
-                            .render_parsed(&tree, scale, true)
+                            .render_parsed(&tree, scale)
                             .map_err(|error| anyhow::anyhow!("{error}"))?;
                         anyhow::Ok((tree, image))
                     })
@@ -272,7 +272,7 @@ impl CachedMermaidDiagram {
                 let value = cx
                     .background_spawn(async move {
                         svg_renderer
-                            .render_parsed(&parsed_svg, scale_factor, true)
+                            .render_parsed(&parsed_svg, scale_factor)
                             .map_err(|error| anyhow::anyhow!("{error}"))
                     })
                     .await;
@@ -1093,7 +1093,6 @@ mod tests {
                 .render_single_frame(
                     br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>"#,
                     1.0,
-                    true,
                 )
                 .unwrap()
         })
@@ -1410,7 +1409,7 @@ mod tests {
                     )
                     .unwrap(),
             );
-            let original_image = svg_renderer.render_parsed(&parsed_svg, 1.0, true).unwrap();
+            let original_image = svg_renderer.render_parsed(&parsed_svg, 1.0).unwrap();
             (parsed_svg, original_image)
         });
 
@@ -1481,7 +1480,7 @@ mod tests {
                     )
                     .unwrap(),
             );
-            let original_image = svg_renderer.render_parsed(&parsed_svg, 1.0, true).unwrap();
+            let original_image = svg_renderer.render_parsed(&parsed_svg, 1.0).unwrap();
             (parsed_svg, original_image)
         });
 
@@ -1661,7 +1660,7 @@ mod tests {
                     )
                     .unwrap(),
             );
-            let image = svg_renderer.render_parsed(&parsed_svg, 1.0, true).unwrap();
+            let image = svg_renderer.render_parsed(&parsed_svg, 1.0).unwrap();
             (parsed_svg, image)
         });
 

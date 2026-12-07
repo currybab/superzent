@@ -175,7 +175,6 @@ impl SvgRenderer {
         &self,
         svg: &ParsedSvg,
         scale_factor: f32,
-        to_brga: bool,
     ) -> Result<Arc<RenderImage>, usvg::Error> {
         let requested_scale = scale_factor * SMOOTH_SVG_SCALE_FACTOR;
         let (pixmap, rasterized_scale) =
@@ -183,10 +182,8 @@ impl SvgRenderer {
         let mut buffer =
             image::ImageBuffer::from_raw(pixmap.width(), pixmap.height(), pixmap.take()).unwrap();
 
-        if to_brga {
-            for pixel in buffer.chunks_exact_mut(4) {
-                swap_rgba_pa_to_bgra(pixel);
-            }
+        for pixel in buffer.chunks_exact_mut(4) {
+            swap_rgba_pa_to_bgra(pixel);
         }
 
         let mut image = RenderImage::new(SmallVec::from_const([Frame::new(buffer)]));
@@ -201,10 +198,9 @@ impl SvgRenderer {
         &self,
         bytes: &[u8],
         scale_factor: f32,
-        to_brga: bool,
     ) -> Result<Arc<RenderImage>, usvg::Error> {
         let svg = self.parse_svg(bytes)?;
-        self.render_parsed(&svg, scale_factor, to_brga)
+        self.render_parsed(&svg, scale_factor)
     }
 
     pub(crate) fn render_alpha_mask(
@@ -324,7 +320,7 @@ mod tests {
             )
             .unwrap();
 
-        let image = renderer.render_parsed(&svg, 2.0, true).unwrap();
+        let image = renderer.render_parsed(&svg, 2.0).unwrap();
 
         assert_eq!(image.size(0).width.0, 8192);
         let logical_size = image.render_size(0);
@@ -345,7 +341,6 @@ mod tests {
         let image = renderer.render_single_frame(
             br##"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="533.333"><filter id="f" x="-5" y="-5" width="100%" height="100%" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"><feFlood flood-color="#808080" result="map"/><feDisplacementMap in="SourceGraphic" in2="map" scale="5" xChannelSelector="R" yChannelSelector="G"/></filter><rect width="8" height="8" transform="translate(557.05 436.333)" filter="url(#f)"/></svg>"##,
             1.,
-            true,
         )?;
 
         let size = image.size(0);
@@ -368,7 +363,7 @@ mod tests {
             0x32, 0x56, 0x52, 0xc8, 0x48, 0xcd, 0x4c, 0xcf, 0x28, 0xb1, 0x55, 0x32, 0x52, 0xd2,
             0xb7, 0x03, 0x00, 0x25, 0x08, 0xdc, 0x66, 0x3e, 0x00, 0x00, 0x00,
         ];
-        let image = SvgRenderer::new(Arc::new(())).render_single_frame(&svgz, 1., true)?;
+        let image = SvgRenderer::new(Arc::new(())).render_single_frame(&svgz, 1.)?;
 
         assert_eq!(image.size(0), Size::new(DevicePixels(6), DevicePixels(4)));
         Ok(())
