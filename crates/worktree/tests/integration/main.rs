@@ -3526,6 +3526,10 @@ async fn test_noisy_dot_git_events_do_not_emit_git_repo_update(cx: &mut TestAppC
         path!("/repo/.git/refs/heads/branch.new"),
         path!("/repo/.git/refs/heads/branch.tmp"),
         path!("/repo/.git/index"),
+        // A ref can share its name with a metadata file that is skipped at
+        // the top of the git directory.
+        path!("/repo/.git/refs/heads/FETCH_HEAD"),
+        path!("/repo/.git/refs/remotes/origin/COMMIT_EDITMSG"),
     ];
     for path in rescan_paths {
         let count_before = repo_update_count.get();

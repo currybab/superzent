@@ -21,7 +21,8 @@ use fuzzy::CharBag;
 use git::{
     BISECT_LOG, COMMIT_MESSAGE, DOT_GIT, FETCH_HEAD, FSMONITOR_DAEMON, GC_PID, GITIGNORE,
     HOOKS_DIR, INFO_DIR, LFS_DIR, LOGS_DIR, LOGS_REF_STASH, OBJECTS_DIR, ORIG_HEAD,
-    REBASE_APPLY_DIR, REBASE_MERGE_DIR, REPO_EXCLUDE, SEQUENCER_DIR, status::GitSummary,
+    REBASE_APPLY_DIR, REBASE_MERGE_DIR, REPO_EXCLUDE, SEQUENCER_DIR, WORKTREES_DIR,
+    status::GitSummary,
 };
 use gpui::{
     App, AppContext as _, AsyncApp, BackgroundExecutor, Context, Entity, EventEmitter, Priority,
@@ -3170,6 +3171,21 @@ impl BackgroundScannerState {
     }
 }
 
+/// Returns the file name of a path inside a git directory when the file is
+/// per-worktree metadata: directly in the git directory, or in a linked
+/// worktree's `worktrees/<name>/`. Anywhere else the same name can be a ref.
+fn git_metadata_file_name(path_in_git_dir: &Path) -> Option<&OsStr> {
+    let mut components = path_in_git_dir.components();
+    let first = components.next()?.as_os_str();
+    match (components.next(), components.next(), components.next()) {
+        (None, ..) => Some(first),
+        (Some(_), Some(file_name), None) if first == OsStr::new(WORKTREES_DIR) => {
+            Some(file_name.as_os_str())
+        }
+        _ => None,
+    }
+}
+
 async fn is_git_dir(path: &Path, fs: &dyn Fs) -> bool {
     if let Some(file_name) = path.file_name()
         && file_name == DOT_GIT
@@ -4250,10 +4266,10 @@ impl BackgroundScanner {
                 }
 
                 if let Some((dot_git_abs_path, path_in_git_dir)) = dot_git_paths {
-                    if skipped_file_names_in_dot_git.iter().any(|skipped| {
-                        path_in_git_dir
-                            .file_name()
-                            .is_some_and(|file_name| file_name == OsStr::new(skipped))
+                    if git_metadata_file_name(&path_in_git_dir).is_some_and(|file_name| {
+                        skipped_file_names_in_dot_git
+                            .iter()
+                            .any(|skipped| file_name == OsStr::new(skipped))
                     }) || (path_in_git_dir.starts_with(LOGS_DIR)
                         && path_in_git_dir != Path::new(LOGS_REF_STASH))
                         || (path_in_git_dir.starts_with(INFO_DIR)
