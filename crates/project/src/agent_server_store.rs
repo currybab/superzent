@@ -1393,30 +1393,57 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
             // previous version in place. `npm exec` keeps one full copy per
             // requested version in its cache.
             let package_name = npm_package_name(&package);
-            node_runtime
-                .run_npm_subcommand(
+            let install_command = node_runtime
+                .npm_command(
                     Some(&install_dir),
                     "install",
                     &[package.as_ref(), "--save-exact"],
                 )
                 .await?;
+
+            env.extend(install_command.env);
+            env.extend(distribution_env);
+            env.extend(extra_env);
+            env.extend(settings_env);
+
+            // The install gets the agent's environment as well, as it did when
+            // `npm exec` installed the package, so that settings such as
+            // `npm_config_registry` keep applying.
+            let output = util::command::new_command(&install_command.path)
+                .args(&install_command.args)
+                .envs(&env)
+                .current_dir(&install_dir)
+                .output()
+                .await
+                .with_context(|| format!("running npm install for {package}"))?;
+            anyhow::ensure!(
+                output.status.success(),
+                "failed to install npm package {package}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+
             let executable = node_runtime::read_package_executable(
                 install_dir.join("node_modules"),
                 package_name,
             )
             .await?;
+            let executable_contents = fs
+                .load_bytes(&executable)
+                .await
+                .with_context(|| format!("reading {}", executable.display()))?;
 
-            let node_binary = node_runtime.binary_path().await?;
-            env.extend(node_runtime::npm_command_env(&node_binary));
-            env.extend(distribution_env);
-            env.extend(extra_env);
-            env.extend(settings_env);
-
-            let mut command_args = vec![executable.to_string_lossy().into_owned()];
+            let (path, mut command_args) = if runs_with_node(&executable, &executable_contents) {
+                (
+                    node_runtime.binary_path().await?,
+                    vec![executable.to_string_lossy().into_owned()],
+                )
+            } else {
+                (executable, Vec::new())
+            };
             command_args.extend(args);
 
             let command = AgentServerCommand {
-                path: node_binary,
+                path,
                 args: command_args,
                 env: Some(env),
             };
@@ -1436,6 +1463,29 @@ fn npm_package_name(package_spec: &str) -> &str {
         Some((package_name, _)) if !package_name.is_empty() => package_name,
         _ => package_spec,
     }
+}
+
+/// Whether the executable of an npm package has to be started with Node. A
+/// package's `bin` entry can also be a script for another interpreter or a
+/// native binary, and those have to be started directly.
+fn runs_with_node(executable: &Path, contents: &[u8]) -> bool {
+    if let Some(rest) = contents.strip_prefix(b"#!") {
+        let line_end = rest
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .unwrap_or(rest.len());
+        let interpreter = String::from_utf8_lossy(&rest[..line_end]);
+        return interpreter
+            .split(|character: char| character == '/' || character.is_whitespace())
+            .any(|part| part == "node");
+    }
+
+    matches!(
+        executable
+            .extension()
+            .and_then(|extension| extension.to_str()),
+        Some("js" | "mjs" | "cjs")
+    )
 }
 
 struct LocalCustomAgent {
@@ -1747,7 +1797,8 @@ impl settings::Settings for AllAgentServersSettings {
 
 #[cfg(test)]
 mod tests {
-    use super::npm_package_name;
+    use super::{npm_package_name, runs_with_node};
+    use std::path::Path;
 
     #[test]
     fn test_npm_package_name() {
@@ -1762,5 +1813,36 @@ mod tests {
         );
         assert_eq!(npm_package_name("agent-package@latest"), "agent-package");
         assert_eq!(npm_package_name("agent-package"), "agent-package");
+    }
+    #[test]
+    fn test_runs_with_node() {
+        let script = Path::new("/agents/node_modules/agent/dist/index.js");
+        assert!(runs_with_node(
+            script,
+            b"#!/usr/bin/env node\nimport './main.js';\n"
+        ));
+        assert!(runs_with_node(script, b"#!/usr/local/bin/node\n"));
+        assert!(runs_with_node(
+            script,
+            b"#!/usr/bin/env -S node --no-warnings\n"
+        ));
+        assert!(runs_with_node(script, b"import './main.js';\n"));
+        assert!(runs_with_node(
+            Path::new("/agents/node_modules/agent/dist/index.mjs"),
+            b"export {};\n"
+        ));
+
+        // Another interpreter, even when the file is named like JavaScript.
+        assert!(!runs_with_node(script, b"#!/bin/sh\nexec agent \"$@\"\n"));
+        assert!(!runs_with_node(script, b"#!/usr/bin/env bun\n"));
+        assert!(!runs_with_node(
+            Path::new("/agents/node_modules/agent/bin/agent"),
+            b"#!/usr/bin/env nodejs-wrapper\n"
+        ));
+        // A native binary.
+        assert!(!runs_with_node(
+            Path::new("/agents/node_modules/agent/bin/agent"),
+            &[0xcf, 0xfa, 0xed, 0xfe, 0x07, 0x00]
+        ));
     }
 }
