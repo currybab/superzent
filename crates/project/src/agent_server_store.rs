@@ -1432,6 +1432,10 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
                 .await
                 .with_context(|| format!("reading {}", executable.display()))?;
 
+            // `npm exec` puts the executables of the installed packages on the
+            // PATH of the command it runs, and an agent may start one by name.
+            prepend_to_path(&mut env, &install_dir.join("node_modules").join(".bin"))?;
+
             let (path, mut command_args) = if runs_with_node(&executable, &executable_contents) {
                 (
                     node_runtime.binary_path().await?,
@@ -1463,6 +1467,17 @@ fn npm_package_name(package_spec: &str) -> &str {
         Some((package_name, _)) if !package_name.is_empty() => package_name,
         _ => package_spec,
     }
+}
+
+/// Puts a directory first in the `PATH` of an environment.
+fn prepend_to_path(env: &mut HashMap<String, String>, directory: &Path) -> Result<()> {
+    let existing = env.get("PATH").cloned().unwrap_or_default();
+    let paths = std::iter::once(directory.to_path_buf())
+        .chain(std::env::split_paths(&existing).filter(|path| !path.as_os_str().is_empty()));
+    let path = std::env::join_paths(paths)
+        .with_context(|| format!("adding {} to PATH", directory.display()))?;
+    env.insert("PATH".to_string(), path.to_string_lossy().into_owned());
+    Ok(())
 }
 
 /// Whether the executable of an npm package has to be passed to Node. A
@@ -1805,7 +1820,8 @@ impl settings::Settings for AllAgentServersSettings {
 
 #[cfg(test)]
 mod tests {
-    use super::{npm_package_name, runs_with_node, shebang_names_node};
+    use super::{npm_package_name, prepend_to_path, runs_with_node, shebang_names_node};
+    use collections::HashMap;
     use std::path::Path;
 
     #[test]
@@ -1862,6 +1878,29 @@ mod tests {
         assert_eq!(
             runs_with_node(script, b"#!/usr/bin/env node\n"),
             cfg!(windows)
+        );
+    }
+    #[test]
+    fn test_prepend_to_path() {
+        let bin_dir = Path::new("/agents/node_modules/.bin");
+        let separator = if cfg!(windows) { ";" } else { ":" };
+
+        let mut env = HashMap::default();
+        env.insert("PATH".to_string(), format!("/node/bin{separator}/usr/bin"));
+        prepend_to_path(&mut env, bin_dir).unwrap();
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some(
+                format!("/agents/node_modules/.bin{separator}/node/bin{separator}/usr/bin")
+                    .as_str()
+            )
+        );
+
+        let mut env = HashMap::default();
+        prepend_to_path(&mut env, bin_dir).unwrap();
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some("/agents/node_modules/.bin")
         );
     }
 }
