@@ -18,6 +18,7 @@ use rpc::{
     proto::{self, ExternalExtensionAgent},
 };
 use schemars::JsonSchema;
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use settings::{RegisterSetting, SettingsStore};
 use sha2::{Digest, Sha256};
@@ -1406,21 +1407,32 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
             env.extend(extra_env);
             env.extend(settings_env);
 
-            // The install gets the agent's environment as well, as it did when
-            // `npm exec` installed the package, so that settings such as
-            // `npm_config_registry` keep applying.
-            let output = util::command::new_command(&install_command.path)
-                .args(&install_command.args)
-                .envs(&env)
-                .current_dir(&install_dir)
-                .output()
-                .await
-                .with_context(|| format!("running npm install for {package}"))?;
-            anyhow::ensure!(
-                output.status.success(),
-                "failed to install npm package {package}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            // An agent that is already installed at the requested version
+            // starts without the registry, as it did from `npm exec`'s cache.
+            let installed_version = node_runtime::read_package_installed_version(
+                install_dir.join("node_modules"),
+                package_name,
+            )
+            .await
+            .log_err()
+            .flatten();
+            if !is_package_installed(&package, installed_version.as_ref()) {
+                // The install gets the agent's environment as well, as it did
+                // when `npm exec` installed the package, so that settings such
+                // as `npm_config_registry` keep applying.
+                let output = util::command::new_command(&install_command.path)
+                    .args(&install_command.args)
+                    .envs(&env)
+                    .current_dir(&install_dir)
+                    .output()
+                    .await
+                    .with_context(|| format!("running npm install for {package}"))?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "failed to install npm package {package}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
 
             let executable = node_runtime::read_package_executable(
                 install_dir.join("node_modules"),
@@ -1466,6 +1478,22 @@ fn npm_package_name(package_spec: &str) -> &str {
     match package_spec.rsplit_once('@') {
         Some((package_name, _)) if !package_name.is_empty() => package_name,
         _ => package_spec,
+    }
+}
+
+/// Whether the installed version of a package is the one a package spec asks
+/// for. That can only be told without the registry when the spec gives an exact
+/// version.
+fn is_package_installed(package_spec: &str, installed_version: Option<&Version>) -> bool {
+    let Some((package_name, version)) = package_spec.rsplit_once('@') else {
+        return false;
+    };
+    if package_name.is_empty() {
+        return false;
+    }
+    match (Version::parse(version), installed_version) {
+        (Ok(requested_version), Some(installed_version)) => requested_version == *installed_version,
+        _ => false,
     }
 }
 
@@ -1820,8 +1848,11 @@ impl settings::Settings for AllAgentServersSettings {
 
 #[cfg(test)]
 mod tests {
-    use super::{npm_package_name, prepend_to_path, runs_with_node, shebang_names_node};
+    use super::{
+        is_package_installed, npm_package_name, prepend_to_path, runs_with_node, shebang_names_node,
+    };
     use collections::HashMap;
+    use semver::Version;
     use std::path::Path;
 
     #[test]
@@ -1902,5 +1933,35 @@ mod tests {
             env.get("PATH").map(String::as_str),
             Some("/agents/node_modules/.bin")
         );
+    }
+    #[test]
+    fn test_is_package_installed() {
+        let installed = Version::new(1, 2, 3);
+
+        assert!(is_package_installed(
+            "agent-package@1.2.3",
+            Some(&installed)
+        ));
+        assert!(is_package_installed(
+            "@scope/agent-package@1.2.3",
+            Some(&installed)
+        ));
+
+        assert!(!is_package_installed(
+            "agent-package@1.2.4",
+            Some(&installed)
+        ));
+        assert!(!is_package_installed("agent-package@1.2.3", None));
+        // Without an exact version, only the registry knows what is current.
+        assert!(!is_package_installed(
+            "agent-package@latest",
+            Some(&installed)
+        ));
+        assert!(!is_package_installed("agent-package", Some(&installed)));
+        assert!(!is_package_installed(
+            "@scope/agent-package",
+            Some(&installed)
+        ));
+        assert!(!is_package_installed("agent-package", None));
     }
 }
