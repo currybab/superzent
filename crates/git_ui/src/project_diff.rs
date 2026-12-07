@@ -725,7 +725,8 @@ impl ProjectDiff {
                         cx,
                     );
                 }
-                buffer_diff::BufferDiffEvent::LanguageChanged
+                buffer_diff::BufferDiffEvent::BaseTextChanged
+                | buffer_diff::BufferDiffEvent::LanguageChanged
                 | buffer_diff::BufferDiffEvent::HunksStagedOrUnstaged(_) => {}
             }
         });

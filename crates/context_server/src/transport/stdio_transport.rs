@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::pin::Pin;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use async_trait::async_trait;
 use futures::io::{BufReader, BufWriter};
 use futures::{
@@ -10,9 +10,9 @@ use futures::{
 use gpui::AsyncApp;
 use settings::Settings as _;
 use smol::channel;
-use smol::process::Child;
 use terminal::terminal_settings::TerminalSettings;
 use util::TryFutureExt as _;
+use util::process::Child;
 use util::shell_builder::ShellBuilder;
 
 use crate::client::ModelContextServerBinary;
@@ -34,22 +34,20 @@ impl StdioTransport {
         let shell = cx.update(|cx| TerminalSettings::get(None, cx).shell.clone());
         let builder = ShellBuilder::new(&shell, cfg!(windows)).non_interactive();
         let mut command =
-            builder.build_smol_command(Some(binary.executable.display().to_string()), &binary.args);
+            builder.build_std_command(Some(binary.executable.display().to_string()), &binary.args);
 
-        command
-            .envs(binary.env.unwrap_or_default())
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
+        command.envs(binary.env.unwrap_or_default());
 
         if let Some(working_directory) = working_directory {
             command.current_dir(working_directory);
         }
 
-        let mut server = command
-            .spawn()
-            .with_context(|| format!("failed to spawn command {command:?})",))?;
+        let mut server = Child::spawn(
+            command,
+            std::process::Stdio::piped(),
+            std::process::Stdio::piped(),
+            std::process::Stdio::piped(),
+        )?;
 
         let stdin = server.stdin.take().unwrap();
         let stdout = server.stdout.take().unwrap();
@@ -148,5 +146,58 @@ impl Transport for StdioTransport {
 impl Drop for StdioTransport {
     fn drop(&mut self) {
         let _ = self.server.kill();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use std::time::Duration;
+
+    async fn signal_process(signal: &str, process_id: &str) -> bool {
+        smol::process::Command::new("kill")
+            .args([signal, process_id])
+            .output()
+            .await
+            .is_ok_and(|output| output.status.success())
+    }
+
+    async fn process_exists(process_id: &str) -> bool {
+        signal_process("-0", process_id).await
+    }
+
+    #[gpui::test]
+    async fn test_drop_kills_processes_started_by_the_server(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+
+        // An MCP server is often a wrapper (`npx`, a shell script) around the
+        // real server process. This stands in for one: it starts `sleep` in
+        // the background and prints its process id.
+        let binary = ModelContextServerBinary {
+            executable: "sh".into(),
+            args: vec!["-c".into(), "sleep 300 & echo $!; wait".into()],
+            env: None,
+            timeout: None,
+        };
+        let transport = StdioTransport::new(binary, &None, &cx.to_async()).unwrap();
+        let process_id = transport.receive().next().await.unwrap().trim().to_string();
+        assert!(process_exists(&process_id).await);
+
+        drop(transport);
+
+        for _ in 0..200 {
+            if !process_exists(&process_id).await {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Do not leave the process behind when the assertion fails.
+        signal_process("-9", &process_id).await;
+        panic!("process {process_id} started by the server survived dropping the transport");
     }
 }
