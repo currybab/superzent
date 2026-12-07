@@ -5228,9 +5228,10 @@ impl Editor {
                                 let row_start =
                                     buffer.point_to_offset(Point::new(start_point.row, 0));
                                 let tab_size = buffer.language_settings_at(start, cx).tab_size;
-                                let tab_size_indent = IndentSize::spaces(tab_size.get());
-                                let reduced_indent =
-                                    existing_indent.with_delta(Ordering::Less, tab_size_indent);
+                                let mut reduced_indent = existing_indent;
+                                reduced_indent.len = reduced_indent
+                                    .len
+                                    .saturating_sub(reduced_indent.outdent_len(tab_size));
                                 let mut new_text = String::new();
                                 new_text.extend(reduced_indent.chars());
                                 new_text.push_str(continuation);
@@ -11366,7 +11367,7 @@ impl Editor {
             let snapshot = buffer.snapshot(cx);
             for selection in &selections {
                 let settings = buffer.language_settings_at(selection.start, cx);
-                let tab_size = settings.tab_size.get();
+                let tab_size = settings.tab_size;
                 let mut rows = selection.spanned_rows(false, &display_map);
 
                 // Avoid re-outdenting a row that has already been outdented by a
@@ -11380,17 +11381,7 @@ impl Editor {
                 for row in rows.iter_rows() {
                     let indent_size = snapshot.indent_size_for_line(row);
                     if indent_size.len > 0 {
-                        let deletion_len = match indent_size.kind {
-                            IndentKind::Space => {
-                                let columns_to_prev_tab_stop = indent_size.len % tab_size;
-                                if columns_to_prev_tab_stop == 0 {
-                                    tab_size
-                                } else {
-                                    columns_to_prev_tab_stop
-                                }
-                            }
-                            IndentKind::Tab => 1,
-                        };
+                        let deletion_len = indent_size.outdent_len(tab_size);
                         let start = if has_multiple_rows
                             || deletion_len > selection.start.column
                             || indent_size.len < selection.start.column
@@ -19339,6 +19330,9 @@ impl Editor {
                 ranges.extend(new_ranges)
             }
 
+            let final_snapshot = multibuffer.snapshot(cx);
+            ranges.sort_by(|a, b| a.start.cmp(&b.start, &final_snapshot));
+
             multibuffer.with_title(title)
         });
         let existing = workspace.active_pane().update(cx, |pane, cx| {
@@ -20158,11 +20152,11 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) {
-        if !self.diagnostics_enabled() {
-            return;
-        }
+        let diagnostics_enabled =
+            self.diagnostics_enabled() && self.diagnostics_max_severity != DiagnosticSeverity::Off;
+        self.diagnostics_enabled = !diagnostics_enabled;
 
-        let new_severity = if self.diagnostics_max_severity == DiagnosticSeverity::Off {
+        let new_severity = if self.diagnostics_enabled {
             EditorSettings::get_global(cx)
                 .diagnostics_max_severity
                 .filter(|severity| severity != &DiagnosticSeverity::Off)
@@ -20171,15 +20165,22 @@ impl Editor {
             DiagnosticSeverity::Off
         };
         self.set_max_diagnostics_severity(new_severity, cx);
-        if self.diagnostics_max_severity == DiagnosticSeverity::Off {
+        if self.diagnostics_enabled {
             self.active_diagnostics = ActiveDiagnostic::None;
+            self.refresh_inline_diagnostics(false, window, cx);
+            // Edits made while diagnostics were off did not pull them.
+            let buffers = self
+                .buffer
+                .read(cx)
+                .all_buffers_iter()
+                .map(|buffer| (buffer.read(cx).remote_id(), buffer))
+                .collect();
+            self.pull_diagnostics_for_buffers(buffers, cx);
+        } else {
             self.inline_diagnostics_update = Task::ready(());
             self.inline_diagnostics.clear();
-        } else {
-            self.refresh_inline_diagnostics(false, window, cx);
+            cx.notify();
         }
-
-        cx.notify();
     }
 
     pub fn toggle_minimap(
@@ -20212,6 +20213,7 @@ impl Editor {
         {
             self.inline_diagnostics_update = Task::ready(());
             self.inline_diagnostics.clear();
+            cx.notify();
             return;
         }
 
@@ -20285,6 +20287,15 @@ impl Editor {
         _window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<()> {
+        let buffer = self.buffer().read(cx).buffer(buffer_id)?;
+        self.pull_diagnostics_for_buffers(vec![(buffer_id, buffer)], cx)
+    }
+
+    fn pull_diagnostics_for_buffers(
+        &mut self,
+        buffers: Vec<(BufferId, Entity<Buffer>)>,
+        cx: &mut Context<Self>,
+    ) -> Option<()> {
         // `ActiveDiagnostic::All` is a special mode where editor's diagnostics are managed by the external view,
         // skip any LSP updates for it.
 
@@ -20299,24 +20310,25 @@ impl Editor {
         }
         let debounce = Duration::from_millis(pull_diagnostics_settings.debounce_ms);
         let project = self.project()?.downgrade();
-        let buffer = self.buffer().read(cx).buffer(buffer_id)?;
 
         self.pull_diagnostics_task = cx.spawn(async move |_, cx| {
             cx.background_executor().timer(debounce).await;
-            if let Ok(task) = project.update(cx, |project, cx| {
-                project.lsp_store().update(cx, |lsp_store, cx| {
-                    lsp_store.pull_diagnostics_for_buffer(buffer, cx)
-                })
-            }) {
-                task.await.log_err();
-            }
-            project
-                .update(cx, |project, cx| {
+            for (buffer_id, buffer) in buffers {
+                if let Ok(task) = project.update(cx, |project, cx| {
                     project.lsp_store().update(cx, |lsp_store, cx| {
-                        lsp_store.pull_document_diagnostics_for_buffer_edit(buffer_id, cx);
+                        lsp_store.pull_diagnostics_for_buffer(buffer, cx)
                     })
-                })
-                .log_err();
+                }) {
+                    task.await.log_err();
+                }
+                project
+                    .update(cx, |project, cx| {
+                        project.lsp_store().update(cx, |lsp_store, cx| {
+                            lsp_store.pull_document_diagnostics_for_buffer_edit(buffer_id, cx);
+                        })
+                    })
+                    .log_err();
+            }
         });
 
         Some(())

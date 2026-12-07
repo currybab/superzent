@@ -16026,6 +16026,7 @@ dependencies = [
  "multi_buffer",
  "pretty_assertions",
  "project",
+ "proto",
  "serde",
  "serde_json",
  "settings",
