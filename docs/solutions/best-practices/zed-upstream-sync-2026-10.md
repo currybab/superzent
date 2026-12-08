@@ -21,7 +21,7 @@ tags:
 
 - The fork's merge-base with upstream is still `be3a5e2c06` (2026-03-18). Fixes are ported by cherry-picking; upstream is never merged.
 - This sync triaged every upstream commit up to **`f16f9652ec` (2026-10-09)**.
-- A later sync continued from there through `c486b4eb19` (2026-12-05). It is recorded in [the December sync](zed-upstream-sync-2026-12.md), which is where the next sync starts. The pending list at the end of this document is still open.
+- A later sync continued from there through `c486b4eb19` (2026-12-05). It is recorded in [the December sync](zed-upstream-sync-2026-12.md), which is where the next sync starts. The pending list at the end of this document was trimmed on 2026-12-08: the items ported in December are listed there, and what is left here is still open.
 - Ported in two PRs:
   - `port/security-deps` (#56) updated wasmtime 36.0.17, cap-std, async-tar 0.6, rustls, and others with published advisories.
   - `port/october-crash-fixes` added 137 upstream PRs: crashes, hangs, data loss, and editor/project/git correctness.
@@ -73,8 +73,6 @@ tags:
 - #52849 `b2db24e58a`: MCP multi-root fix entangled with upstream OAuth and ai_disabled state
 - #61365 `ac44e9f5df`: depends on skipped #52849 MCP rework
 - #62026 `b5764581d2`: depends on skipped #52849 MCP rework
-- #62921 `907ed09c9f`: read-only autosave fix is a 7-file capability-event refactor; needs hand port
-- #64659 `532532bb80`: out-of-bounds inlay hint filter conflicts in 3 files; fork's inlay hint pipeline differs
 - #51244 `4d13f01c89`: MCP refresh on worktree changes recalculates agent tools and breaks 12 agent tests without the rest of the upstream MCP series
 - #61562 `90b1549310`: per-chunk inlay hint replacement; fork cancels the in-flight fetch on refresh, so the upstream race (and its test) can't be reproduced
 - #52158 `6d09eded79`: middle-click bracketed paste only runs on Linux/FreeBSD
@@ -84,6 +82,7 @@ tags:
 - #53362: written against the project-group restore (#53032, #53217), which the fork lacks. The fork's startup path already falls back per workspace.
 - #60477 `99b0ed6b55` (and its follow-up #63213 `279da63882`): the red-X session loss only affects session-based restore, which Superzent's startup doesn't use.
 - #52671 `f83313d0e0` and its replacement #65546 `8231a43e45`: fix tab-switcher selection changing on mouse hover. The fork's picker doesn't select on hover, since #50827 isn't in the fork.
+- #55124: anchored menus with negative coordinates. Upstream's three tests pass in the fork without the fix (checked 2026-12-06).
 
 ## Ported after this record
 
@@ -145,50 +144,30 @@ These fork-only follow-ups sit on top of upstream code, so expect small conflict
 
 ## Pending for the next sync
 
-These apply to the fork but were not ported yet. All were triaged against fork HEAD on 2026-10-10.
+These apply to the fork but were not ported yet. All were triaged against fork HEAD on 2026-10-10, and all are in upstream's stable release v1.31.0. For most of them, nobody has checked yet whether the bug exists in the fork.
+
+The items that fork PRs #92 to #101 ported in December were removed from this list on 2026-12-08. [The December sync](zed-upstream-sync-2026-12.md) lists them.
 
 - **Terminal:**
   - #46648 stable terminal size when the scrollbar appears. It rewrites `ui/src/components/scrollbar.rs` on top of gpui's `Anchor` API from #47154, which the fork lacks, so it needs a hand port of the shared scrollbar.
   - #54884 `b41505358f` terminal hyperlinks shown correctly while content changes. Hand port into the fork's inline `Terminal::make_content`, since upstream split out `alacritty.rs` (#57483).
 - **Buffer search:**
-  - #54451 `ce08d965bc` + #56681 `3a8d012d1a` Cmd-E seeds the search query on macOS. Port together; the fork's extra `SearchableItem` impl in `agent_ui/src/text_thread_editor.rs` needs the new signature.
+  - #54451 `ce08d965bc` + #56681 `3a8d012d1a` Cmd-E seeds the search query on macOS. Port together; the fork's extra `SearchableItem` impl in `agent_ui/src/text_thread_editor.rs` needs the new signature. #56681 conflicts in 11 places.
 - **Panels:**
   - #59439 `94c6647995` zoomed panels closing when focus moves within them. Large hand port, because the fork's agent panel still uses `ActiveView`.
-- **ACP:**
+- **ACP** (CI doesn't run the tests of `agent` and `acp_thread`):
   - #64544 ACP terminal exit status
   - #64708 stale ACP tool output
   - #53216 duplicated ACP prompts
   - #58367 tool-call locations outside the project
-- **Workspace:**
-  - #62921 read-only autosave (needs a hand port)
 - **gpui:**
-  - #58803 image texture leak
-  - #58134 stuck tooltips
-  - #53378 list scrollbar drag
-  - #55124 anchored menus with negative coordinates
-  - #58245 traffic-light padding
-  - #52641 SVG BGRA
-  - #64537 standalone modifier keystrokes
+  - #64537 standalone modifier keystrokes. It only matters when the keymap editor records a binding for a lone modifier such as `shift`, and it conflicts in three files.
 - **AI:**
-  - #53884 action_log race
-  - #54863 disabled MCP tools still callable
-  - #54793 MCP zombie processes
-  - small provider fixes
-- **Editor (hand port):**
-  - #55863 reference highlight order
-  - #58221 newline outdent
-  - #53165 sticky-header autoscroll
-  - #61677 project search keeps closed buffers
-  - #61275 hot-path perf
-  - #52907 + #60963 diagnostics re-enabling themselves
+  - small provider fixes. No PR numbers were recorded, so they need a new triage.
 - **Project and git (hand port):**
   - #63863 FSEvents fd usage (needs the notify bump chain)
-  - #57895, #58624, #57763, #58959
-  - #53560 npx registry prefix
-  - #51605 code_actions_on_format
-  - #60798 npm 12 output
-  - #61492 outer repo excludes in nested repos
-  - #61750 npm cache growth
+  - #57895 file watching stops when project settings exclude `.git`. Linux only, so it can't be reproduced on the maintainer's Mac.
+  - #51605 `code_actions_on_format` edits reverted when there is no formatter. It conflicts with the fork's changes in `lsp_store.rs`.
   - #59087, #59069, #59044, #60205 git process perf (skipped above)
 - **Ported in part:**
   - #64525: only the `file_types` crash; invalid scan-exclusion patterns still drop all exclusions
