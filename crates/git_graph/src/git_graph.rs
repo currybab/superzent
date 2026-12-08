@@ -449,7 +449,8 @@ type ActiveLaneIdx = usize;
 
 enum AllCommitCount {
     NotLoaded,
-    Loaded(usize),
+    Loading(usize),
+    FullyLoaded(usize),
 }
 
 #[derive(Debug)]
@@ -692,7 +693,7 @@ impl GraphData {
             }));
         }
 
-        self.max_commit_count = AllCommitCount::Loaded(self.commits.len());
+        self.max_commit_count = AllCommitCount::Loading(self.commits.len());
     }
 }
 
@@ -1010,9 +1011,17 @@ impl GitGraph {
                                 None => self.pending_selection_not_found(),
                             }
                         }
+                        let count = match self.graph_data.max_commit_count {
+                            AllCommitCount::FullyLoaded(count) | AllCommitCount::Loading(count) => {
+                                count
+                            }
+                            AllCommitCount::NotLoaded => 0,
+                        };
+                        self.graph_data.max_commit_count = AllCommitCount::FullyLoaded(count);
+                        cx.notify();
                     }
                     GitGraphEvent::LoadingError => {
-                        // todo(git_graph): Wire this up with the UI
+                        cx.notify();
                     }
                     GitGraphEvent::CountUpdated(commit_count) => {
                         let old_count = self.graph_data.commits.len();
@@ -2026,7 +2035,8 @@ impl GitGraph {
         let viewport_height = table_state.scroll_handle.viewport().size.height;
 
         let commit_count = match self.graph_data.max_commit_count {
-            AllCommitCount::Loaded(count) => count,
+            AllCommitCount::Loading(count) => count,
+            AllCommitCount::FullyLoaded(count) => count,
             AllCommitCount::NotLoaded => self.graph_data.commits.len(),
         };
         let content_height = self.row_height * commit_count;
@@ -2091,17 +2101,24 @@ impl GitGraph {
             )
             .into_any_element()
     }
-}
 
-impl Render for GitGraph {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let description_width_fraction = 0.72;
-        let date_width_fraction = 0.12;
-        let author_width_fraction = 0.10;
-        let commit_width_fraction = 0.06;
+    fn commit_count_and_loading_state(&mut self, cx: &mut Context<Self>) -> (usize, bool) {
+        match self.graph_data.max_commit_count {
+            AllCommitCount::FullyLoaded(count) => (count, false),
+            AllCommitCount::Loading(count) => {
+                let is_loading = self
+                    .get_selected_repository(cx)
+                    .map(|repository| {
+                        repository.update(cx, |repository, cx| {
+                            repository
+                                .graph_data(self.log_source.clone(), self.log_order, 0..0, cx)
+                                .is_loading
+                        })
+                    })
+                    .unwrap_or(false);
 
-        let (commit_count, is_loading) = match self.graph_data.max_commit_count {
-            AllCommitCount::Loaded(count) => (count, true),
+                (count, is_loading)
+            }
             AllCommitCount::NotLoaded => {
                 let (commit_count, is_loading) =
                     if let Some(repository) = self.get_selected_repository(cx) {
@@ -2126,7 +2143,18 @@ impl Render for GitGraph {
 
                 (commit_count, is_loading)
             }
-        };
+        }
+    }
+}
+
+impl Render for GitGraph {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let description_width_fraction = 0.72;
+        let date_width_fraction = 0.12;
+        let author_width_fraction = 0.10;
+        let commit_width_fraction = 0.06;
+
+        let (commit_count, is_loading) = self.commit_count_and_loading_state(cx);
 
         let content = if commit_count == 0 {
             let message = if is_loading {
@@ -3150,6 +3178,48 @@ mod tests {
                 adversarial, num_commits, error
             );
         }
+    }
+
+    #[gpui::test]
+    async fn test_empty_repository_graph_stops_loading(cx: &mut TestAppContext) {
+        init_test_with_theme(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({
+                ".git": {},
+                "file.txt": "content",
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace_weak =
+            multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
+        let git_graph = cx.new_window_entity(|window, cx| {
+            GitGraph::new(project.clone(), workspace_weak, window, cx)
+        });
+        cx.run_until_parked();
+
+        // The first call starts loading, as the first render does.
+        git_graph.update(&mut *cx, |graph, cx| {
+            graph.commit_count_and_loading_state(cx);
+        });
+        cx.run_until_parked();
+
+        let (commit_count, is_loading) = git_graph.update(&mut *cx, |graph, cx| {
+            graph.commit_count_and_loading_state(cx)
+        });
+        assert_eq!(commit_count, 0);
+        assert!(!is_loading, "empty graph data should stop loading");
     }
 
     #[gpui::test]
