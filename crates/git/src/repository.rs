@@ -2710,58 +2710,7 @@ impl GitRepository for RealGitRepository {
             command.stdout(Stdio::piped());
             command.stderr(Stdio::piped());
 
-            let mut child = command.spawn()?;
-            let stdout = child.stdout.take().context("failed to get stdout")?;
-            let stderr = child.stderr.take().context("failed to get stderr")?;
-            let mut reader = BufReader::new(stdout);
-
-            let mut line_buffer = String::new();
-            let mut lines: Vec<String> = Vec::with_capacity(GRAPH_CHUNK_SIZE);
-
-            loop {
-                line_buffer.clear();
-                let bytes_read = reader.read_line(&mut line_buffer).await?;
-
-                if bytes_read == 0 {
-                    if !lines.is_empty() {
-                        let commits = parse_initial_graph_output(lines.iter().map(|s| s.as_str()));
-                        if request_tx.send(commits).await.is_err() {
-                            log::warn!(
-                                "initial_graph_data: receiver dropped while sending commits"
-                            );
-                        }
-                    }
-                    break;
-                }
-
-                let line = line_buffer.trim_end_matches('\n').to_string();
-                lines.push(line);
-
-                if lines.len() >= GRAPH_CHUNK_SIZE {
-                    let commits = parse_initial_graph_output(lines.iter().map(|s| s.as_str()));
-                    if request_tx.send(commits).await.is_err() {
-                        log::warn!("initial_graph_data: receiver dropped while streaming commits");
-                        break;
-                    }
-                    lines.clear();
-                }
-            }
-
-            let status = child.status().await?;
-            if !status.success() {
-                let mut stderr_output = String::new();
-                BufReader::new(stderr)
-                    .read_to_string(&mut stderr_output)
-                    .await
-                    .log_err();
-
-                if stderr_output.is_empty() {
-                    anyhow::bail!("git log command failed with {}", status);
-                } else {
-                    anyhow::bail!("git log command failed with {}: {}", status, stderr_output);
-                }
-            }
-            Ok(())
+            stream_initial_graph_commits(command.spawn()?, request_tx).await
         }
         .boxed()
     }
@@ -2873,6 +2822,72 @@ async fn read_single_commit_response<R: smol::io::AsyncBufRead + Unpin>(
     let content_str = String::from_utf8_lossy(&content);
     parse_cat_file_commit(*sha, &content_str)
         .ok_or_else(|| anyhow!("failed to parse commit {}", sha))
+}
+
+/// Reads the commits a `git log` process prints and sends them on in chunks.
+/// Fails with what git wrote to stderr when it exits with an error.
+async fn stream_initial_graph_commits(
+    mut child: util::command::Child,
+    request_tx: Sender<Vec<Arc<InitialGraphCommitData>>>,
+) -> Result<()> {
+    let stdout = child.stdout.take().context("failed to get stdout")?;
+    let stderr = child.stderr.take().context("failed to get stderr")?;
+
+    let read_commits = async move {
+        let mut reader = BufReader::new(stdout);
+        let mut line_buffer = String::new();
+        let mut lines: Vec<String> = Vec::with_capacity(GRAPH_CHUNK_SIZE);
+
+        loop {
+            line_buffer.clear();
+            let bytes_read = reader.read_line(&mut line_buffer).await?;
+
+            if bytes_read == 0 {
+                if !lines.is_empty() {
+                    let commits = parse_initial_graph_output(lines.iter().map(|s| s.as_str()));
+                    if request_tx.send(commits).await.is_err() {
+                        log::warn!("initial_graph_data: receiver dropped while sending commits");
+                    }
+                }
+                break;
+            }
+
+            let line = line_buffer.trim_end_matches('\n').to_string();
+            lines.push(line);
+
+            if lines.len() >= GRAPH_CHUNK_SIZE {
+                let commits = parse_initial_graph_output(lines.iter().map(|s| s.as_str()));
+                if request_tx.send(commits).await.is_err() {
+                    log::warn!("initial_graph_data: receiver dropped while streaming commits");
+                    break;
+                }
+                lines.clear();
+            }
+        }
+        anyhow::Ok(())
+    };
+    // stderr is read while the commits are, because git blocks once its stderr
+    // pipe is full and would then never finish writing the commits.
+    let read_stderr = async move {
+        let mut stderr_output = String::new();
+        BufReader::new(stderr)
+            .read_to_string(&mut stderr_output)
+            .await
+            .log_err();
+        stderr_output
+    };
+    let (read_commits_result, stderr_output) = futures::join!(read_commits, read_stderr);
+    read_commits_result?;
+
+    let status = child.status().await?;
+    if !status.success() {
+        if stderr_output.is_empty() {
+            anyhow::bail!("git log command failed with {}", status);
+        } else {
+            anyhow::bail!("git log command failed with {}: {}", status, stderr_output);
+        }
+    }
+    Ok(())
 }
 
 fn parse_initial_graph_output<'a>(
@@ -3428,6 +3443,76 @@ mod tests {
             std::env::set_var("GIT_CONFIG_GLOBAL", "");
             std::env::set_var("GIT_CONFIG_SYSTEM", "");
         }
+    }
+
+    /// Runs `stream_initial_graph_commits` on the output of a shell script, off
+    /// the test thread, so that a read that never ends fails the test instead of
+    /// hanging it.
+    #[cfg(unix)]
+    fn stream_script_output(
+        script: &'static str,
+    ) -> (Result<(), String>, Vec<Arc<InitialGraphCommitData>>) {
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = smol::block_on(async {
+                // This runs a shell script that stands in for git, not git itself.
+                #[allow(clippy::disallowed_methods)]
+                let mut command = new_command("sh");
+                command
+                    .args(["-c", script])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                let (request_tx, request_rx) = smol::channel::unbounded();
+                let result = stream_initial_graph_commits(command.spawn()?, request_tx).await;
+                let mut commits = Vec::new();
+                while let Ok(chunk) = request_rx.try_recv() {
+                    commits.extend(chunk);
+                }
+                anyhow::Ok((result.map_err(|error| error.to_string()), commits))
+            });
+            result_tx.send(result).ok();
+        });
+
+        result_rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("reading the output of the process should not hang")
+            .expect("the process should start")
+    }
+
+    // A process that fills its stderr pipe blocks until someone reads it. Reading
+    // stderr only after stdout has ended then waits forever.
+    #[cfg(unix)]
+    #[test]
+    fn test_stream_initial_graph_commits_reads_large_stderr() {
+        let (result, commits) = stream_script_output(
+            "i=0; while [ $i -lt 4000 ]; do \
+            echo \"diagnostic line $i with some padding to fill the pipe faster\" >&2; \
+            i=$((i+1)); done; echo 'fatal: the end' >&2; exit 3",
+        );
+
+        let error = result.expect_err("a failing process should be reported as an error");
+        assert!(
+            error.contains("fatal: the end"),
+            "the error should carry what the process wrote to stderr, got: {error}"
+        );
+        assert!(commits.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_stream_initial_graph_commits_ignores_stderr_on_success() {
+        let (result, commits) = stream_script_output(
+            "echo 'warning: something harmless' >&2; \
+            printf '%040d\\0%040d\\0HEAD, refs/heads/main\\n' 2 1; \
+            printf '%040d\\0\\0\\n' 1",
+        );
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].parents.len(), 1);
+        assert_eq!(commits[0].parents[0], commits[1].sha);
+        assert_eq!(commits[0].ref_names.len(), 2);
+        assert!(commits[1].parents.is_empty());
     }
 
     #[gpui::test]
