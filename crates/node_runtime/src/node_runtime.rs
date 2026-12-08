@@ -238,11 +238,16 @@ impl NodeRuntime {
             .await
     }
 
-    pub async fn npm_command(&self, subcommand: &str, args: &[&str]) -> Result<NpmCommand> {
+    pub async fn npm_command(
+        &self,
+        prefix_dir: Option<&Path>,
+        subcommand: &str,
+        args: &[&str],
+    ) -> Result<NpmCommand> {
         let http = self.0.lock().await.http.clone();
         self.instance()
             .await
-            .npm_command(http.proxy(), subcommand, args)
+            .npm_command(prefix_dir, http.proxy(), subcommand, args)
             .await
     }
 
@@ -268,7 +273,13 @@ impl NodeRuntime {
             )
             .await?;
 
-        let mut info: NpmInfo = serde_json::from_slice(&output.stdout)?;
+        let mut info: NpmInfo =
+            deserialize_npm_info_from_response(&output.stdout).map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to parse npm info response: {e}\nstdout: {}",
+                    String::from_utf8_lossy(&output.stdout)
+                )
+            })?;
         info.dist_tags
             .latest
             .or_else(|| info.versions.pop())
@@ -352,6 +363,21 @@ pub struct NpmInfo {
     versions: Vec<Version>,
 }
 
+/// Parse NpmInfo from npm info --json output, handling both v11 and >= v12 formats.
+fn deserialize_npm_info_from_response(data: &[u8]) -> Result<NpmInfo, serde_json::Error> {
+    let value: serde_json::Value = serde_json::from_slice(data)?;
+
+    // npm >= 12 returns an array with one object: [ { ... } ]
+    if let serde_json::Value::Array(items) = &value
+        && let [item] = items.as_slice()
+    {
+        return NpmInfo::deserialize(item);
+    }
+
+    // npm <= v11 returns a bare JSON object: { ... }
+    NpmInfo::deserialize(value)
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub struct NpmInfoDistTags {
     latest: Option<Version>,
@@ -372,6 +398,7 @@ trait NodeRuntimeTrait: Send + Sync {
 
     async fn npm_command(
         &self,
+        prefix_dir: Option<&Path>,
         proxy: Option<&Url>,
         subcommand: &str,
         args: &[&str],
@@ -504,6 +531,8 @@ impl ManagedNodeRuntime {
             log::info!("Extracted Node.js to {}", node_containing_dir.display())
         }
 
+        clear_npm_cache(&node_dir.join("cache")).await;
+
         // Note: Not in the `if !valid {}` so we can populate these for existing installations
         _ = fs::create_dir(node_dir.join("cache")).await;
         _ = fs::write(node_dir.join("blank_user_npmrc"), []).await;
@@ -554,11 +583,13 @@ impl NodeRuntimeTrait for ManagedNodeRuntime {
         args: &[&str],
     ) -> Result<Output> {
         let attempt = || async {
-            let npm_command = self.npm_command(proxy, subcommand, args).await?;
+            let npm_command = self.npm_command(directory, proxy, subcommand, args).await?;
             let mut command = util::command::new_command(npm_command.path);
             command.args(npm_command.args);
             command.envs(npm_command.env);
-            configure_npm_command(&mut command, directory);
+            if let Some(directory) = directory {
+                command.current_dir(directory);
+            }
             command.output().await.map_err(|e| anyhow!("{e}"))
         };
 
@@ -586,6 +617,7 @@ impl NodeRuntimeTrait for ManagedNodeRuntime {
 
     async fn npm_command(
         &self,
+        prefix_dir: Option<&Path>,
         proxy: Option<&Url>,
         subcommand: &str,
         args: &[&str],
@@ -604,6 +636,7 @@ impl NodeRuntimeTrait for ManagedNodeRuntime {
 
         let command_args = build_npm_command_args(
             Some(&npm_file),
+            prefix_dir,
             &self.installation_path.join("cache"),
             Some(&self.installation_path.join("blank_user_npmrc")),
             Some(&self.installation_path.join("blank_global_npmrc")),
@@ -611,7 +644,7 @@ impl NodeRuntimeTrait for ManagedNodeRuntime {
             subcommand,
             args,
         );
-        let command_env = npm_command_env(Some(&node_binary));
+        let command_env = npm_command_env(&node_binary);
 
         Ok(NpmCommand {
             path: node_binary,
@@ -633,7 +666,6 @@ impl NodeRuntimeTrait for ManagedNodeRuntime {
 pub struct SystemNodeRuntime {
     node: PathBuf,
     npm: PathBuf,
-    global_node_modules: PathBuf,
     scratch_dir: PathBuf,
 }
 
@@ -665,19 +697,14 @@ impl SystemNodeRuntime {
 
         let scratch_dir = paths::data_dir().join("node");
         fs::create_dir(&scratch_dir).await.ok();
+        clear_npm_cache(&scratch_dir.join("cache")).await;
         fs::create_dir(scratch_dir.join("cache")).await.ok();
 
-        let mut this = Self {
+        Ok(Self {
             node,
             npm,
-            global_node_modules: PathBuf::default(),
             scratch_dir,
-        };
-        let output = this.run_npm_subcommand(None, None, "root", &["-g"]).await?;
-        this.global_node_modules =
-            PathBuf::from(String::from_utf8_lossy(&output.stdout).to_string());
-
-        Ok(this)
+        })
     }
 
     async fn detect() -> std::result::Result<Self, DetectError> {
@@ -722,11 +749,13 @@ impl NodeRuntimeTrait for SystemNodeRuntime {
         subcommand: &str,
         args: &[&str],
     ) -> anyhow::Result<Output> {
-        let npm_command = self.npm_command(proxy, subcommand, args).await?;
+        let npm_command = self.npm_command(directory, proxy, subcommand, args).await?;
         let mut command = util::command::new_command(npm_command.path);
         command.args(npm_command.args);
         command.envs(npm_command.env);
-        configure_npm_command(&mut command, directory);
+        if let Some(directory) = directory {
+            command.current_dir(directory);
+        }
         let output = command.output().await?;
         anyhow::ensure!(
             output.status.success(),
@@ -739,12 +768,14 @@ impl NodeRuntimeTrait for SystemNodeRuntime {
 
     async fn npm_command(
         &self,
+        prefix_dir: Option<&Path>,
         proxy: Option<&Url>,
         subcommand: &str,
         args: &[&str],
     ) -> Result<NpmCommand> {
         let command_args = build_npm_command_args(
             None,
+            prefix_dir,
             &self.scratch_dir.join("cache"),
             None,
             None,
@@ -752,7 +783,7 @@ impl NodeRuntimeTrait for SystemNodeRuntime {
             subcommand,
             args,
         );
-        let command_env = npm_command_env(Some(&self.node));
+        let command_env = npm_command_env(&self.node);
 
         Ok(NpmCommand {
             path: self.npm.clone(),
@@ -799,6 +830,72 @@ pub async fn read_package_installed_version(
     Ok(Some(package_json.version))
 }
 
+pub async fn read_package_executable(
+    node_module_directory: PathBuf,
+    name: &str,
+) -> Result<PathBuf> {
+    let package_directory = node_module_directory.join(name);
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Bin {
+        Path(String),
+        Named(HashMap<String, String>),
+    }
+
+    #[derive(Deserialize)]
+    struct PackageJson {
+        bin: Option<Bin>,
+    }
+
+    let package_json_path = package_directory.join("package.json");
+    let mut file = fs::File::open(&package_json_path)
+        .await
+        .with_context(|| format!("opening {}", package_json_path.display()))?;
+    let mut contents = String::new();
+    file.read_to_string(&mut contents).await?;
+    let package_json: PackageJson = serde_json::from_str(&contents)
+        .with_context(|| format!("parsing {}", package_json_path.display()))?;
+
+    let relative_path = match package_json.bin {
+        Some(Bin::Path(path)) => path,
+        Some(Bin::Named(bins)) => {
+            let unscoped_name = name.rsplit('/').next().unwrap_or(name);
+            // As `npm exec` does, take the executable when every entry is an
+            // alias of the same file, and the one named like the package
+            // otherwise.
+            let mut paths = bins.values();
+            let first_path = paths.next();
+            let path = if paths.all(|path| Some(path) == first_path) {
+                first_path
+            } else {
+                bins.get(unscoped_name)
+            };
+            path.with_context(|| {
+                format!("npm package {name} declares no executable named {unscoped_name}")
+            })?
+            .clone()
+        }
+        None => bail!("npm package {name} declares no executable"),
+    };
+
+    Ok(package_directory.join(relative_path))
+}
+
+// The download cache is never pruned by npm, and nothing in it has to survive a
+// restart. It is removed as a whole, because deleting single downloads leaves
+// npm's index pointing at files that are gone.
+async fn clear_npm_cache(cache_dir: &Path) {
+    if let Err(error) = fs::remove_dir_all(cache_dir).await
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        log::warn!(
+            "failed to clear npm cache at {}: {error}",
+            cache_dir.display()
+        );
+    }
+}
+
 #[derive(Clone)]
 pub struct UnavailableNodeRuntime {
     error_message: Arc<String>,
@@ -825,6 +922,7 @@ impl NodeRuntimeTrait for UnavailableNodeRuntime {
 
     async fn npm_command(
         &self,
+        _: Option<&Path>,
         _proxy: Option<&Url>,
         _subcommand: &str,
         _args: &[&str],
@@ -838,13 +936,6 @@ impl NodeRuntimeTrait for UnavailableNodeRuntime {
         _: &str,
     ) -> Result<Option<Version>> {
         bail!("{}", self.error_message)
-    }
-}
-
-fn configure_npm_command(command: &mut util::command::Command, directory: Option<&Path>) {
-    if let Some(directory) = directory {
-        command.current_dir(directory);
-        command.args(["--prefix".into(), directory.to_path_buf()]);
     }
 }
 
@@ -865,6 +956,7 @@ fn proxy_argument(proxy: Option<&Url>) -> Option<String> {
 
 fn build_npm_command_args(
     entrypoint: Option<&Path>,
+    prefix_dir: Option<&Path>,
     cache_dir: &Path,
     user_config: Option<&Path>,
     global_config: Option<&Path>,
@@ -875,6 +967,10 @@ fn build_npm_command_args(
     let mut command_args = Vec::new();
     if let Some(entrypoint) = entrypoint {
         command_args.push(entrypoint.to_string_lossy().into_owned());
+    }
+    if let Some(prefix_dir) = prefix_dir {
+        command_args.push("--prefix".into());
+        command_args.push(prefix_dir.to_string_lossy().into_owned());
     }
     command_args.push(subcommand.to_string());
     command_args.push(format!("--cache={}", cache_dir.display()));
@@ -894,12 +990,10 @@ fn build_npm_command_args(
     command_args
 }
 
-fn npm_command_env(node_binary: Option<&Path>) -> HashMap<String, String> {
+pub fn npm_command_env(node_binary: &Path) -> HashMap<String, String> {
     let mut command_env = HashMap::new();
-    if let Some(node_binary) = node_binary {
-        let env_path = path_with_node_binary_prepended(node_binary).unwrap_or_default();
-        command_env.insert("PATH".into(), env_path.to_string_lossy().into_owned());
-    }
+    let env_path = path_with_node_binary_prepended(node_binary).unwrap_or_default();
+    command_env.insert("PATH".into(), env_path.to_string_lossy().into_owned());
 
     if let Ok(node_ca_certs) = env::var(NODE_CA_CERTS_ENV_VAR) {
         if !node_ca_certs.is_empty() {
@@ -928,9 +1022,16 @@ fn npm_command_env(node_binary: Option<&Path>) -> HashMap<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use http_client::Url;
+    use std::path::Path;
 
-    use super::proxy_argument;
+    use anyhow::Result;
+    use http_client::Url;
+    use semver::Version;
+
+    use super::{
+        build_npm_command_args, clear_npm_cache, deserialize_npm_info_from_response,
+        proxy_argument, read_package_executable,
+    };
 
     // Map localhost to 127.0.0.1
     // NodeRuntime without environment information can not parse `localhost` correctly.
@@ -959,5 +1060,190 @@ mod tests {
                 "Incorrectly mapped localhost to 127.0.0.1"
             );
         }
+    }
+
+    #[test]
+    fn test_deserialize_npm_info_npm11_format() -> Result<()> {
+        let json = r#"{
+            "dist-tags": { "latest": "3.0.0" },
+            "versions": ["1.0.0", "2.0.0", "3.0.0"]
+        }"#;
+
+        let info = deserialize_npm_info_from_response(json.as_bytes())?;
+        assert_eq!(info.dist_tags.latest, Some(Version::parse("3.0.0")?));
+        assert_eq!(
+            info.versions,
+            vec![
+                Version::parse("1.0.0")?,
+                Version::parse("2.0.0")?,
+                Version::parse("3.0.0")?
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_deserialize_npm_v12_format() -> Result<()> {
+        let json = r#"[
+            {
+                "dist-tags": { "latest": "3.0.0" },
+                "versions": ["1.0.0", "2.0.0", "3.0.0"]
+            }
+        ]"#;
+
+        let info = deserialize_npm_info_from_response(json.as_bytes())?;
+        assert_eq!(info.dist_tags.latest, Some(Version::parse("3.0.0")?));
+        assert_eq!(
+            info.versions,
+            vec![
+                Version::parse("1.0.0")?,
+                Version::parse("2.0.0")?,
+                Version::parse("3.0.0")?
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_build_npm_command_args_inserts_prefix_before_subcommand() {
+        let args = build_npm_command_args(
+            None,
+            Some(Path::new("/tmp/zed-prefix")),
+            Path::new("/tmp/cache"),
+            None,
+            None,
+            None,
+            "exec",
+            &["--yes", "--", "agent-package"],
+        );
+
+        assert_eq!(
+            args,
+            vec![
+                "--prefix".to_string(),
+                "/tmp/zed-prefix".to_string(),
+                "exec".to_string(),
+                "--cache=/tmp/cache".to_string(),
+                "--yes".to_string(),
+                "--".to_string(),
+                "agent-package".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_build_npm_command_args_keeps_entrypoint_before_prefix() {
+        let args = build_npm_command_args(
+            Some(Path::new("/tmp/npm-cli.js")),
+            Some(Path::new("/tmp/zed-prefix")),
+            Path::new("/tmp/cache"),
+            None,
+            None,
+            None,
+            "exec",
+            &["--yes"],
+        );
+
+        assert_eq!(
+            args,
+            vec![
+                "/tmp/npm-cli.js".to_string(),
+                "--prefix".to_string(),
+                "/tmp/zed-prefix".to_string(),
+                "exec".to_string(),
+                "--cache=/tmp/cache".to_string(),
+                "--yes".to_string(),
+            ]
+        );
+    }
+    fn write_package_json(node_modules: &Path, name: &str, contents: &str) -> Result<()> {
+        let package_directory = node_modules.join(name);
+        std::fs::create_dir_all(&package_directory)?;
+        std::fs::write(package_directory.join("package.json"), contents)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_package_executable() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let node_modules = temp_dir.path().join("node_modules");
+
+        write_package_json(&node_modules, "single", r#"{ "bin": "dist/cli.js" }"#)?;
+        write_package_json(
+            &node_modules,
+            "@scope/agent",
+            r#"{ "bin": { "other": "dist/other.js", "agent": "dist/agent.js" } }"#,
+        )?;
+        write_package_json(
+            &node_modules,
+            "renamed",
+            r#"{ "bin": { "something-else": "bin/run.js" } }"#,
+        )?;
+        write_package_json(
+            &node_modules,
+            "aliased",
+            r#"{ "bin": { "one": "dist/cli.js", "two": "dist/cli.js" } }"#,
+        )?;
+        write_package_json(&node_modules, "library", r#"{ "version": "1.0.0" }"#)?;
+        write_package_json(
+            &node_modules,
+            "ambiguous",
+            r#"{ "bin": { "one": "one.js", "two": "two.js" } }"#,
+        )?;
+
+        smol::block_on(async {
+            assert_eq!(
+                read_package_executable(node_modules.clone(), "single").await?,
+                node_modules.join("single").join("dist/cli.js")
+            );
+            assert_eq!(
+                read_package_executable(node_modules.clone(), "@scope/agent").await?,
+                node_modules.join("@scope/agent").join("dist/agent.js")
+            );
+            assert_eq!(
+                read_package_executable(node_modules.clone(), "renamed").await?,
+                node_modules.join("renamed").join("bin/run.js")
+            );
+            assert_eq!(
+                read_package_executable(node_modules.clone(), "aliased").await?,
+                node_modules.join("aliased").join("dist/cli.js")
+            );
+            assert!(
+                read_package_executable(node_modules.clone(), "library")
+                    .await
+                    .is_err()
+            );
+            assert!(
+                read_package_executable(node_modules.clone(), "ambiguous")
+                    .await
+                    .is_err()
+            );
+            assert!(
+                read_package_executable(node_modules.clone(), "missing")
+                    .await
+                    .is_err()
+            );
+            anyhow::Ok(())
+        })
+    }
+
+    #[test]
+    fn test_clear_npm_cache_removes_everything() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let cache_dir = temp_dir.path().join("cache");
+        std::fs::create_dir_all(cache_dir.join("_npx").join("abc"))?;
+        std::fs::write(
+            cache_dir.join("_npx").join("abc").join("package.json"),
+            "{}",
+        )?;
+
+        smol::block_on(async {
+            clear_npm_cache(&cache_dir).await;
+            // A second call has nothing to remove and must not fail.
+            clear_npm_cache(&cache_dir).await;
+        });
+
+        assert!(!cache_dir.exists());
+        Ok(())
     }
 }

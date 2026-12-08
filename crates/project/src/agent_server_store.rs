@@ -18,6 +18,7 @@ use rpc::{
     proto::{self, ExternalExtensionAgent},
 };
 use schemars::JsonSchema;
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use settings::{RegisterSetting, SettingsStore};
 use sha2::{Digest, Sha256};
@@ -534,8 +535,10 @@ impl AgentServerStore {
                                 agent_name.clone(),
                                 ExternalAgentEntry::new(
                                     Box::new(LocalRegistryNpxAgent {
+                                        fs: fs.clone(),
                                         node_runtime: node_runtime.clone(),
                                         project_environment: project_environment.clone(),
+                                        registry_id: Arc::from(name.as_str()),
                                         package: agent.package.clone(),
                                         args: agent.args.clone(),
                                         distribution_env: agent.env.clone(),
@@ -957,6 +960,22 @@ impl ExternalAgentServer for RemoteExternalAgentServer {
     }
 }
 
+fn sanitize_path_component(input: &str) -> String {
+    let sanitized = input
+        .chars()
+        .map(|character| match character {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '_' | '-' => character,
+            _ => '-',
+        })
+        .collect::<String>();
+
+    if sanitized.is_empty() {
+        "unknown".to_string()
+    } else {
+        sanitized
+    }
+}
+
 pub struct LocalExtensionArchiveAgent {
     pub fs: Arc<dyn Fs>,
     pub http_client: Arc<dyn HttpClient>,
@@ -1188,7 +1207,7 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
 
             let dir = paths::external_agents_dir()
                 .join("registry")
-                .join(registry_id.as_ref());
+                .join(sanitize_path_component(&registry_id));
             fs.create_dir(&dir).await?;
 
             let os = if cfg!(target_os = "macos") {
@@ -1331,8 +1350,10 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
 }
 
 struct LocalRegistryNpxAgent {
+    fs: Arc<dyn Fs>,
     node_runtime: NodeRuntime,
     project_environment: Entity<ProjectEnvironment>,
+    registry_id: Arc<str>,
     package: SharedString,
     args: Vec<String>,
     distribution_env: HashMap<String, String>,
@@ -1346,8 +1367,10 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
         _new_version_available_tx: Option<watch::Sender<Option<String>>>,
         cx: &mut AsyncApp,
     ) -> Task<Result<AgentServerCommand>> {
+        let fs = self.fs.clone();
         let node_runtime = self.node_runtime.clone();
         let project_environment = self.project_environment.downgrade();
+        let registry_id = self.registry_id.clone();
         let package = self.package.clone();
         let args = self.args.clone();
         let distribution_env = self.distribution_env.clone();
@@ -1361,29 +1384,83 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
                 .await
                 .unwrap_or_default();
 
-            let mut exec_args = Vec::new();
-            exec_args.push("--yes".to_string());
-            exec_args.push(package.to_string());
-            if !args.is_empty() {
-                exec_args.push("--".to_string());
-                exec_args.extend(args);
-            }
+            let install_dir = paths::external_agents_dir()
+                .join("registry")
+                .join("npx")
+                .join(sanitize_path_component(&registry_id));
+            fs.create_dir(&install_dir).await?;
 
-            let npm_command = node_runtime
+            // Installing into a directory that is reused lets npm replace the
+            // previous version in place. `npm exec` keeps one full copy per
+            // requested version in its cache.
+            let package_name = npm_package_name(&package);
+            let install_command = node_runtime
                 .npm_command(
-                    "exec",
-                    &exec_args.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
+                    Some(&install_dir),
+                    "install",
+                    &[package.as_ref(), "--save-exact"],
                 )
                 .await?;
 
-            env.extend(npm_command.env);
+            env.extend(install_command.env);
             env.extend(distribution_env);
             env.extend(extra_env);
             env.extend(settings_env);
 
+            // An agent that is already installed at the requested version
+            // starts without the registry, as it did from `npm exec`'s cache.
+            let installed_version = node_runtime::read_package_installed_version(
+                install_dir.join("node_modules"),
+                package_name,
+            )
+            .await
+            .log_err()
+            .flatten();
+            if !is_package_installed(&package, installed_version.as_ref()) {
+                // The install gets the agent's environment as well, as it did
+                // when `npm exec` installed the package, so that settings such
+                // as `npm_config_registry` keep applying.
+                let output = util::command::new_command(&install_command.path)
+                    .args(&install_command.args)
+                    .envs(&env)
+                    .current_dir(&install_dir)
+                    .output()
+                    .await
+                    .with_context(|| format!("running npm install for {package}"))?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "failed to install npm package {package}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+
+            let executable = node_runtime::read_package_executable(
+                install_dir.join("node_modules"),
+                package_name,
+            )
+            .await?;
+            let executable_contents = fs
+                .load_bytes(&executable)
+                .await
+                .with_context(|| format!("reading {}", executable.display()))?;
+
+            // `npm exec` puts the executables of the installed packages on the
+            // PATH of the command it runs, and an agent may start one by name.
+            prepend_to_path(&mut env, &install_dir.join("node_modules").join(".bin"))?;
+
+            let (path, mut command_args) = if runs_with_node(&executable, &executable_contents) {
+                (
+                    node_runtime.binary_path().await?,
+                    vec![executable.to_string_lossy().into_owned()],
+                )
+            } else {
+                (executable, Vec::new())
+            };
+            command_args.extend(args);
+
             let command = AgentServerCommand {
-                path: npm_command.path,
-                args: npm_command.args,
+                path,
+                args: command_args,
                 env: Some(env),
             };
 
@@ -1394,6 +1471,72 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
+}
+
+/// Returns the package name of an npm package spec such as `@scope/name@1.2.3`.
+fn npm_package_name(package_spec: &str) -> &str {
+    match package_spec.rsplit_once('@') {
+        Some((package_name, _)) if !package_name.is_empty() => package_name,
+        _ => package_spec,
+    }
+}
+
+/// Whether the installed version of a package is the one a package spec asks
+/// for. That can only be told without the registry when the spec gives an exact
+/// version.
+fn is_package_installed(package_spec: &str, installed_version: Option<&Version>) -> bool {
+    let Some((package_name, version)) = package_spec.rsplit_once('@') else {
+        return false;
+    };
+    if package_name.is_empty() {
+        return false;
+    }
+    match (Version::parse(version), installed_version) {
+        (Ok(requested_version), Some(installed_version)) => requested_version == *installed_version,
+        _ => false,
+    }
+}
+
+/// Puts a directory first in the `PATH` of an environment.
+fn prepend_to_path(env: &mut HashMap<String, String>, directory: &Path) -> Result<()> {
+    let existing = env.get("PATH").cloned().unwrap_or_default();
+    let paths = std::iter::once(directory.to_path_buf())
+        .chain(std::env::split_paths(&existing).filter(|path| !path.as_os_str().is_empty()));
+    let path = std::env::join_paths(paths)
+        .with_context(|| format!("adding {} to PATH", directory.display()))?;
+    env.insert("PATH".to_string(), path.to_string_lossy().into_owned());
+    Ok(())
+}
+
+/// Whether the executable of an npm package has to be passed to Node. A
+/// package's `bin` entry can also be a script for another interpreter or a
+/// native binary, and those are started directly.
+///
+/// A script with a shebang is started directly as well where the system reads
+/// shebangs. That keeps its interpreter and the options the shebang gives it,
+/// the way `npm exec` runs it. Windows does not read shebangs, so a Node script
+/// is passed to Node there.
+fn runs_with_node(executable: &Path, contents: &[u8]) -> bool {
+    if let Some(rest) = contents.strip_prefix(b"#!") {
+        let line_end = rest
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .unwrap_or(rest.len());
+        return cfg!(windows) && shebang_names_node(&rest[..line_end]);
+    }
+
+    matches!(
+        executable
+            .extension()
+            .and_then(|extension| extension.to_str()),
+        Some("js" | "mjs" | "cjs")
+    )
+}
+
+fn shebang_names_node(shebang: &[u8]) -> bool {
+    String::from_utf8_lossy(shebang)
+        .split_whitespace()
+        .any(|argument| argument.rsplit('/').next() == Some("node"))
 }
 
 struct LocalCustomAgent {
@@ -1700,5 +1843,125 @@ impl settings::Settings for AllAgentServersSettings {
                 .map(|(k, v)| (k, v.into()))
                 .collect(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        is_package_installed, npm_package_name, prepend_to_path, runs_with_node, shebang_names_node,
+    };
+    use collections::HashMap;
+    use semver::Version;
+    use std::path::Path;
+
+    #[test]
+    fn test_npm_package_name() {
+        assert_eq!(npm_package_name("agent-package@1.2.3"), "agent-package");
+        assert_eq!(
+            npm_package_name("@scope/agent-package@1.2.3-beta.1"),
+            "@scope/agent-package"
+        );
+        assert_eq!(
+            npm_package_name("@scope/agent-package"),
+            "@scope/agent-package"
+        );
+        assert_eq!(npm_package_name("agent-package@latest"), "agent-package");
+        assert_eq!(npm_package_name("agent-package"), "agent-package");
+    }
+    #[test]
+    fn test_shebang_names_node() {
+        assert!(shebang_names_node(b"/usr/bin/env node"));
+        assert!(shebang_names_node(b"/usr/local/bin/node"));
+        assert!(shebang_names_node(
+            b"/usr/bin/env -S node --conditions=agent"
+        ));
+        assert!(!shebang_names_node(b"/bin/sh"));
+        assert!(!shebang_names_node(b"/usr/bin/env bun"));
+        assert!(!shebang_names_node(b"/usr/bin/env nodejs-wrapper"));
+    }
+
+    #[test]
+    fn test_runs_with_node() {
+        let script = Path::new("/agents/node_modules/agent/dist/index.js");
+        let binary = Path::new("/agents/node_modules/agent/bin/agent");
+
+        // Without a shebang, only JavaScript files are passed to Node.
+        assert!(runs_with_node(script, b"import './main.js';\n"));
+        assert!(runs_with_node(
+            Path::new("/agents/node_modules/agent/dist/index.mjs"),
+            b"export {};\n"
+        ));
+        assert!(!runs_with_node(
+            binary,
+            &[0xcf, 0xfa, 0xed, 0xfe, 0x07, 0x00]
+        ));
+
+        // A script for another interpreter is never passed to Node, even when
+        // the file is named like JavaScript.
+        assert!(!runs_with_node(script, b"#!/bin/sh\nexec agent \"$@\"\n"));
+        assert!(!runs_with_node(script, b"#!/usr/bin/env bun\n"));
+
+        // A Node script with a shebang is started directly where the system
+        // reads shebangs, which keeps options such as `--conditions`.
+        let node_script = b"#!/usr/bin/env -S node --conditions=agent\nimport './main.js';\n";
+        assert_eq!(runs_with_node(script, node_script), cfg!(windows));
+        assert_eq!(
+            runs_with_node(script, b"#!/usr/bin/env node\n"),
+            cfg!(windows)
+        );
+    }
+    #[test]
+    fn test_prepend_to_path() {
+        let bin_dir = Path::new("/agents/node_modules/.bin");
+        let separator = if cfg!(windows) { ";" } else { ":" };
+
+        let mut env = HashMap::default();
+        env.insert("PATH".to_string(), format!("/node/bin{separator}/usr/bin"));
+        prepend_to_path(&mut env, bin_dir).unwrap();
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some(
+                format!("/agents/node_modules/.bin{separator}/node/bin{separator}/usr/bin")
+                    .as_str()
+            )
+        );
+
+        let mut env = HashMap::default();
+        prepend_to_path(&mut env, bin_dir).unwrap();
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some("/agents/node_modules/.bin")
+        );
+    }
+    #[test]
+    fn test_is_package_installed() {
+        let installed = Version::new(1, 2, 3);
+
+        assert!(is_package_installed(
+            "agent-package@1.2.3",
+            Some(&installed)
+        ));
+        assert!(is_package_installed(
+            "@scope/agent-package@1.2.3",
+            Some(&installed)
+        ));
+
+        assert!(!is_package_installed(
+            "agent-package@1.2.4",
+            Some(&installed)
+        ));
+        assert!(!is_package_installed("agent-package@1.2.3", None));
+        // Without an exact version, only the registry knows what is current.
+        assert!(!is_package_installed(
+            "agent-package@latest",
+            Some(&installed)
+        ));
+        assert!(!is_package_installed("agent-package", Some(&installed)));
+        assert!(!is_package_installed(
+            "@scope/agent-package",
+            Some(&installed)
+        ));
+        assert!(!is_package_installed("agent-package", None));
     }
 }
