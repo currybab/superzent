@@ -152,7 +152,7 @@ impl MasterProcess {
         askpass_script_path: &std::ffi::OsStr,
         additional_args: Vec<String>,
         socket_path: &std::path::Path,
-        destination: &str,
+        destination_args: Vec<String>,
     ) -> Result<Self> {
         let args = [
             "-N",
@@ -176,7 +176,7 @@ impl MasterProcess {
 
         master_process.arg(format!("ControlPath={}", socket_path.display()));
 
-        let process = master_process.arg(&destination).spawn()?;
+        let process = master_process.args(destination_args).spawn()?;
 
         Ok(MasterProcess { process })
     }
@@ -199,7 +199,7 @@ impl MasterProcess {
     pub fn new(
         askpass_script_path: &std::ffi::OsStr,
         additional_args: Vec<String>,
-        destination: &str,
+        destination_args: Vec<String>,
     ) -> Result<Self> {
         // On Windows, `ControlMaster` and `ControlPath` are not supported:
         // https://github.com/PowerShell/Win32-OpenSSH/issues/405
@@ -207,10 +207,7 @@ impl MasterProcess {
         //
         // Using an ugly workaround to detect connection establishment
         // -N doesn't work with JumpHosts as windows openssh never closes stdin in that case
-        let args = [
-            "-t",
-            &format!("echo '{}'; exec $0", Self::CONNECTION_ESTABLISHED_MAGIC),
-        ];
+        let remote_command = format!("echo '{}'; exec $0", Self::CONNECTION_ESTABLISHED_MAGIC);
 
         let mut master_process = util::command::new_command("ssh");
         master_process
@@ -221,8 +218,9 @@ impl MasterProcess {
             .env("SSH_ASKPASS_REQUIRE", "force")
             .env("SSH_ASKPASS", askpass_script_path)
             .args(additional_args)
-            .arg(destination)
-            .args(args);
+            .arg("-t")
+            .args(destination_args)
+            .arg(remote_command);
 
         let process = master_process.spawn()?;
 
@@ -322,7 +320,7 @@ impl RemoteConnection for SshRemoteConnection {
                 ssh_shell,
                 *ssh_shell_kind,
                 socket.ssh_command_options(),
-                &socket.connection_options.ssh_destination(),
+                socket.connection_options.ssh_destination_args(),
                 interactive,
             )
         } else {
@@ -337,7 +335,7 @@ impl RemoteConnection for SshRemoteConnection {
                 ssh_shell,
                 *ssh_shell_kind,
                 socket.ssh_command_options(),
-                &socket.connection_options.ssh_destination(),
+                socket.connection_options.ssh_destination_args(),
                 interactive,
             )
         }
@@ -359,7 +357,7 @@ impl RemoteConnection for SshRemoteConnection {
                 remote_port
             ));
         }
-        args.push(socket.connection_options.ssh_destination());
+        args.extend(socket.connection_options.ssh_destination_args());
         Ok(CommandTemplate {
             program: "ssh".into(),
             args,
@@ -515,8 +513,6 @@ impl SshRemoteConnection {
     ) -> Result<Self> {
         use askpass::AskPassResult;
 
-        let destination = connection_options.ssh_destination();
-
         let temp_dir = tempfile::Builder::new()
             .prefix("zed-ssh-session")
             .tempdir()?;
@@ -541,14 +537,14 @@ impl SshRemoteConnection {
         let mut master_process = MasterProcess::new(
             askpass.script_path().as_ref(),
             connection_options.additional_args(),
-            &destination,
+            connection_options.ssh_destination_args(),
         )?;
         #[cfg(not(windows))]
         let mut master_process = MasterProcess::new(
             askpass.script_path().as_ref(),
             connection_options.additional_args(),
             &socket_path,
-            &destination,
+            connection_options.ssh_destination_args(),
         )?;
 
         let result = select_biased! {
@@ -1009,7 +1005,9 @@ impl SshRemoteConnection {
         if let Some(args) = args {
             command.args(args);
         }
-        command.arg(src_path).arg(format!(
+        // scp and sftp have no option for the username, so `--` keeps a destination beginning
+        // with `-` from being parsed as an option. They pass the username on to ssh via `-l`.
+        command.arg("--").arg(src_path).arg(format!(
             "{}:{}",
             self.socket.connection_options.scp_destination(),
             dest_path_str
@@ -1027,7 +1025,9 @@ impl SshRemoteConnection {
                 .unwrap_or_default(),
         );
         command.arg("-b").arg("-");
-        command.arg(self.socket.connection_options.scp_destination());
+        command
+            .arg("--")
+            .arg(self.socket.connection_options.scp_destination());
         command.stdin(Stdio::piped());
         command
     }
@@ -1160,12 +1160,14 @@ impl SshSocket {
             let separator = shell_kind.sequential_commands_separator();
             format!("cd{separator} {to_run}")
         };
-        self.ssh_options(&mut command, true)
-            .arg(self.connection_options.ssh_destination());
+        self.ssh_options(&mut command, true);
+        // Options have to come before the destination, which ends them with `--`.
         if !allow_pseudo_tty {
             command.arg("-T");
         }
-        command.arg(to_run);
+        command
+            .args(self.connection_options.ssh_destination_args())
+            .arg(to_run);
         log::debug!("ssh {:?}", command);
         command
     }
@@ -1557,17 +1559,19 @@ impl SshConnectionOptions {
         })
     }
 
-    pub fn ssh_destination(&self) -> String {
-        let mut result = String::default();
+    /// Arguments identifying the remote for `ssh`, which must come after all other options.
+    ///
+    /// The username is passed via `-l` and the host after `--` so that neither is parsed as
+    /// an option when it begins with `-`.
+    fn ssh_destination_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
         if let Some(username) = &self.username {
-            // Username might be: username1@username2@ip2
-            let username = urlencoding::encode(username);
-            result.push_str(&username);
-            result.push('@');
+            args.push("-l".to_string());
+            args.push(username.clone());
         }
-
-        result.push_str(&self.host.to_string());
-        result
+        args.push("--".to_string());
+        args.push(self.host.to_string());
+        args
     }
 
     pub fn additional_args_for_scp(&self) -> Vec<String> {
@@ -1644,7 +1648,7 @@ fn build_command_posix(
     ssh_shell: &str,
     ssh_shell_kind: ShellKind,
     ssh_options: Vec<String>,
-    ssh_destination: &str,
+    ssh_destination_args: Vec<String>,
     interactive: Interactive,
 ) -> Result<CommandTemplate> {
     use std::fmt::Write as _;
@@ -1726,7 +1730,7 @@ fn build_command_posix(
         Interactive::No => args.push("-T".into()),
     }
     // The destination must come after all options but before the command
-    args.push(ssh_destination.into());
+    args.extend(ssh_destination_args);
     args.push(exec);
 
     Ok(CommandTemplate {
@@ -1747,7 +1751,7 @@ fn build_command_windows(
     ssh_shell: &str,
     _ssh_shell_kind: ShellKind,
     ssh_options: Vec<String>,
-    ssh_destination: &str,
+    ssh_destination_args: Vec<String>,
     interactive: Interactive,
 ) -> Result<CommandTemplate> {
     use base64::Engine as _;
@@ -1822,7 +1826,7 @@ fn build_command_windows(
     }
 
     // The destination must come after all options but before the command
-    args.push(ssh_destination.into());
+    args.extend(ssh_destination_args);
 
     // Windows OpenSSH server incorrectly escapes the command string when the PTY is used.
     // The simplest way to work around this is to use a base64 encoded command, which doesn't require escaping.
@@ -1873,7 +1877,12 @@ mod tests {
             "/bin/bash",
             ShellKind::Posix,
             vec!["-o".to_string(), "ControlMaster=auto".to_string()],
-            "user@host",
+            vec![
+                "-l".to_string(),
+                "user".to_string(),
+                "--".to_string(),
+                "host".to_string(),
+            ],
             Interactive::No,
         )?;
         assert_eq!(command.program, "ssh");
@@ -1893,7 +1902,12 @@ mod tests {
             "/bin/fish",
             ShellKind::Fish,
             vec!["-p".to_string(), "2222".to_string()],
-            "user@host",
+            vec![
+                "-l".to_string(),
+                "user".to_string(),
+                "--".to_string(),
+                "host".to_string(),
+            ],
             Interactive::Yes,
         )?;
 
@@ -1905,7 +1919,10 @@ mod tests {
                 "2222",
                 "-q",
                 "-t",
-                "user@host",
+                "-l",
+                "user",
+                "--",
+                "host",
                 "cd \"$HOME/work\" && exec env 'INPUT_VA=val' remote_program arg1 arg2"
             ]
         );
@@ -1927,7 +1944,12 @@ mod tests {
             "/bin/fish",
             ShellKind::Fish,
             vec!["-p".to_string(), "2222".to_string()],
-            "user@host",
+            vec![
+                "-l".to_string(),
+                "user".to_string(),
+                "--".to_string(),
+                "host".to_string(),
+            ],
             Interactive::Yes,
         )?;
 
@@ -1941,7 +1963,10 @@ mod tests {
                 "1:foo:2",
                 "-q",
                 "-t",
-                "user@host",
+                "-l",
+                "user",
+                "--",
+                "host",
                 "cd && exec env 'INPUT_VA=val' /bin/fish -l"
             ]
         );
@@ -1966,7 +1991,12 @@ mod tests {
             "/bin/bash",
             ShellKind::Posix,
             vec![],
-            "user@host",
+            vec![
+                "-l".to_string(),
+                "user".to_string(),
+                "--".to_string(),
+                "host".to_string(),
+            ],
             Interactive::No,
         )?;
 
@@ -2160,7 +2190,12 @@ mod tests {
             "/bin/bash",
             ShellKind::Posix,
             vec![],
-            "user@host",
+            vec![
+                "-l".to_string(),
+                "user".to_string(),
+                "--".to_string(),
+                "host".to_string(),
+            ],
             Interactive::No,
         )?;
 
@@ -2171,5 +2206,47 @@ mod tests {
         );
 
         Ok(())
+    }
+    #[test]
+    fn test_ssh_destination_args_pass_username_verbatim() {
+        let args_for = |username: &str| {
+            SshConnectionOptions {
+                host: "192.168.1.50".into(),
+                username: Some(username.to_string()),
+                ..Default::default()
+            }
+            .ssh_destination_args()
+        };
+
+        assert_eq!(
+            args_for(r"DOMAIN\user"),
+            ["-l", r"DOMAIN\user", "--", "192.168.1.50"]
+        );
+        assert_eq!(
+            args_for("DOMAIN/user"),
+            ["-l", "DOMAIN/user", "--", "192.168.1.50"]
+        );
+        assert_eq!(
+            args_for("user@jumphost"),
+            ["-l", "user@jumphost", "--", "192.168.1.50"]
+        );
+        assert_eq!(
+            args_for("-oProxyCommand=touch /tmp/pwned"),
+            [
+                "-l",
+                "-oProxyCommand=touch /tmp/pwned",
+                "--",
+                "192.168.1.50"
+            ]
+        );
+
+        let options = SshConnectionOptions {
+            host: "-oProxyCommand=touch /tmp/pwned".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            options.ssh_destination_args(),
+            ["--", "-oProxyCommand=touch /tmp/pwned"]
+        );
     }
 }
