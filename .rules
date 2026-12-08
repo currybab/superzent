@@ -153,7 +153,8 @@ Before porting an upstream fix, verify the bug actually exists in this fork — 
 
 - If the fix repairs a regression from a named upstream PR, check whether the regression-introducing commit is in our history: `git merge-base --is-ancestor <regression-sha> HEAD` (exit 0 = we have it). Example: the libgit2 removal (#53453) never landed here, so fixes for its regressions (e.g. #58359) don't apply.
 - Grep fork HEAD for the upstream diff's pre-fix pattern (its `-` lines). If the file or function was rewritten in the fork (e.g. git graph lives in `crates/git_graph`, not upstream's `git_ui/src/git_graph.rs`), the fix may be moot or need adaptation rather than a cherry-pick.
-- Deprioritize bugs only reachable through features this fork doesn't use (remote/SSH/collab projects).
+- Only port upstream changes that are in an upstream stable release. Check with `git merge-base --is-ancestor <sha> <latest stable tag>`, and with `git log --grep='#<number>' <tag>` for fixes that were backported to the release branch under a new hash. `v0.7.x` tags are Superzent's own.
+- Deprioritize bugs only reachable through features this fork doesn't use (collab projects). Remote (SSH) projects are in use, so their fixes rank with the rest.
 - To judge cherry-pick conflicts, simulate with the commit's parent as base: `git merge-tree --write-tree --merge-base=<sha>^ HEAD <sha>`. Using the fork merge-base as base gives false "clean" reads.
 
 # Pull request hygiene

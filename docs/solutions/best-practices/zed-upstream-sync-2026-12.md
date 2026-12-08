@@ -79,7 +79,7 @@ After the triage, items from the October pending list and from the skipped lists
 - #60978 and #53320 were on no list. #60978 is the follow-up that repairs the swapped branches #52907 left in `toggle_diagnostics`. #53320 came out of a regression review of fork PRs #87 and #97: the fork discarded the exit status and stderr of `git log`, so a failed load looked like a repository without commits.
 - #64744, #62921 and #64659 were on the skipped lists. A second look at every skipped item on 2026-12-08 found the pre-fix code of all three in the fork.
 - That second look confirmed the reasons for #55124, #61562, #52158, #60960, #56715 with #61325, #52671 with #65546, #53362 and #65769. The MCP series (#52849, #61365, #62026, #51244), the workspace restore fixes (#54224, #60477, #63213), the git process perf changes, #62800, #66110 and #67092 were only checked for size and for the PRs they build on, not reproduced.
-- Remote (SSH) fixes no longer rank below the rest. `.rules` still says to deprioritize them; that line is out of date.
+- Remote (SSH) fixes no longer rank below the rest. `.rules` says so since this record.
 
 ## Traps found during this sync
 
