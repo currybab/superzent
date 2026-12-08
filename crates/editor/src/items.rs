@@ -840,7 +840,7 @@ impl Item for Editor {
     }
 
     fn can_save(&self, cx: &App) -> bool {
-        if self.read_only(cx) {
+        if self.all_buffers_read_only(cx) {
             return false;
         }
         let buffer = &self.buffer().read(cx);
@@ -858,7 +858,7 @@ impl Item for Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        if self.read_only(cx) {
+        if self.all_buffers_read_only(cx) {
             return Task::ready(Ok(()));
         }
         // Add meta data tracking # of auto saves

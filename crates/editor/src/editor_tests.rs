@@ -14147,6 +14147,20 @@ async fn test_read_only_buffer_can_be_saved_as(cx: &mut TestAppContext) {
 
 #[gpui::test]
 async fn test_format_and_save_skip_read_only_buffers_in_multi_buffer(cx: &mut TestAppContext) {
+    check_format_and_save_skip_read_only_buffers_in_multi_buffer(false, cx).await;
+}
+
+// A buffer that turns read-only while it is in a multibuffer makes the multibuffer itself
+// report as read-only. The other buffers still have to be formatted and saved.
+#[gpui::test]
+async fn test_format_and_save_skip_buffers_made_read_only_in_multi_buffer(cx: &mut TestAppContext) {
+    check_format_and_save_skip_read_only_buffers_in_multi_buffer(true, cx).await;
+}
+
+async fn check_format_and_save_skip_read_only_buffers_in_multi_buffer(
+    make_read_only_after_adding: bool,
+    cx: &mut TestAppContext,
+) {
     init_test(cx, |_| {});
 
     let fs = FakeFs::new(cx.executor());
@@ -14208,7 +14222,9 @@ async fn test_format_and_save_skip_read_only_buffers_in_multi_buffer(cx: &mut Te
         })
         .await
         .unwrap();
-    read_only_buffer.update(cx, |buffer, cx| buffer.set_capability(Read, cx));
+    if !make_read_only_after_adding {
+        read_only_buffer.update(cx, |buffer, cx| buffer.set_capability(Read, cx));
+    }
 
     let multi_buffer = cx.new(|cx| {
         let mut multi_buffer = MultiBuffer::new(ReadWrite);
@@ -14231,6 +14247,10 @@ async fn test_format_and_save_skip_read_only_buffers_in_multi_buffer(cx: &mut Te
     let (editor, cx) = cx.add_window_view(|window, cx| {
         build_editor_with_project(project.clone(), multi_buffer, window, cx)
     });
+    if make_read_only_after_adding {
+        read_only_buffer.update(cx, |buffer, cx| buffer.set_capability(Read, cx));
+        cx.run_until_parked();
+    }
 
     fake_servers.next().await.unwrap();
 
