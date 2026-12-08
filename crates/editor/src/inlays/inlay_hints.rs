@@ -4801,6 +4801,61 @@ let c = 3;"#
             .unwrap();
     }
 
+    #[gpui::test]
+    async fn test_inlay_hints_at_buffer_bounds(cx: &mut TestAppContext) {
+        use crate::test::editor_lsp_test_context::EditorLspTestContext;
+        use gpui::UpdateGlobal as _;
+        use settings::SettingsContent;
+
+        let mut cx = EditorLspTestContext::new_rust(
+            lsp::ServerCapabilities {
+                inlay_hint_provider: Some(lsp::OneOf::Left(true)),
+                ..lsp::ServerCapabilities::default()
+            },
+            cx,
+        )
+        .await;
+
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, &|settings: &mut SettingsContent| {
+                    settings.project.all_languages.defaults.inlay_hints =
+                        Some(InlayHintSettingsContent {
+                            enabled: Some(true),
+                            edit_debounce_ms: Some(0),
+                            scroll_debounce_ms: Some(0),
+                            ..InlayHintSettingsContent::default()
+                        })
+                });
+            });
+        });
+
+        cx.set_state("ˇfoo\nbar");
+
+        cx.lsp
+            .set_request_handler::<lsp::request::InlayHintRequest, _, _>(|_, _| async move {
+                let hint = |line, character, kind, label: &str| lsp::InlayHint {
+                    position: lsp::Position::new(line, character),
+                    label: lsp::InlayHintLabel::String(label.to_string()),
+                    kind: Some(kind),
+                    text_edits: None,
+                    tooltip: None,
+                    padding_left: None,
+                    padding_right: None,
+                    data: None,
+                };
+                Ok(Some(vec![
+                    hint(1090, 1090, lsp::InlayHintKind::PARAMETER, "row_overflow"),
+                    hint(1090, 0, lsp::InlayHintKind::TYPE, "row_overflow"),
+                    hint(0, 1090, lsp::InlayHintKind::PARAMETER, "clipped_column"),
+                    hint(1, 3, lsp::InlayHintKind::TYPE, "buffer_end"),
+                ]))
+            });
+        cx.background_executor.run_until_parked();
+
+        cx.assert_display_state("ˇfooclipped_column\nbarbuffer_end");
+    }
+
     pub(crate) fn init_test(cx: &mut TestAppContext, f: &dyn Fn(&mut AllLanguageSettingsContent)) {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
