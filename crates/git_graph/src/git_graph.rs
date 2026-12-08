@@ -853,6 +853,7 @@ pub struct GitGraph {
     log_order: LogOrder,
     selected_commit_diff: Option<CommitDiff>,
     selected_commit_diff_stats: Option<(usize, usize)>,
+    selected_commit_diff_load_failed: bool,
     _commit_diff_task: Option<Task<()>>,
     commit_details_split_state: Entity<SplitState>,
     selected_repo_id: Option<RepositoryId>,
@@ -951,6 +952,7 @@ impl GitGraph {
             graph_canvas_bounds: Rc::new(Cell::new(None)),
             selected_commit_diff: None,
             selected_commit_diff_stats: None,
+            selected_commit_diff_load_failed: false,
             log_source,
             log_order,
             commit_details_split_state: cx.new(|_cx| SplitState::new()),
@@ -979,6 +981,7 @@ impl GitGraph {
         self.selected_commit_sha = None;
         self.selected_commit_diff = None;
         self.selected_commit_diff_stats = None;
+        self.selected_commit_diff_load_failed = false;
         self._commit_diff_task = None;
     }
 
@@ -1255,8 +1258,9 @@ impl GitGraph {
             cx.notify();
         });
 
-        // The same commit selected again after a refresh keeps its loaded details.
-        if self.selected_commit_sha == Some(sha) {
+        // The same commit selected again after a refresh keeps its details, loaded
+        // or still loading. A load that failed is tried again.
+        if self.selected_commit_sha == Some(sha) && !self.selected_commit_diff_load_failed {
             cx.notify();
             return;
         }
@@ -1264,6 +1268,7 @@ impl GitGraph {
         self.selected_commit_sha = Some(sha);
         self.selected_commit_diff = None;
         self.selected_commit_diff_stats = None;
+        self.selected_commit_diff_load_failed = false;
         self.changed_files_scroll_handle
             .scroll_to_item(0, ScrollStrategy::Top);
 
@@ -1274,15 +1279,29 @@ impl GitGraph {
         let diff_receiver = repository.update(cx, |repo, _| repo.load_commit_diff(sha.to_string()));
 
         self._commit_diff_task = Some(cx.spawn(async move |this, cx| {
-            if let Ok(Ok(diff)) = diff_receiver.await {
-                this.update(cx, |this, cx| {
-                    let stats = compute_diff_stats(&diff);
-                    this.selected_commit_diff = Some(diff);
-                    this.selected_commit_diff_stats = Some(stats);
-                    cx.notify();
-                })
-                .ok();
-            }
+            let diff = match diff_receiver.await {
+                Ok(Ok(diff)) => Some(diff),
+                Ok(Err(error)) => {
+                    log::error!("failed to load the changes of commit {sha}: {error:#}");
+                    None
+                }
+                Err(_) => {
+                    log::error!("loading the changes of commit {sha} was canceled");
+                    None
+                }
+            };
+            this.update(cx, |this, cx| {
+                match diff {
+                    Some(diff) => {
+                        let stats = compute_diff_stats(&diff);
+                        this.selected_commit_diff = Some(diff);
+                        this.selected_commit_diff_stats = Some(stats);
+                    }
+                    None => this.selected_commit_diff_load_failed = true,
+                }
+                cx.notify();
+            })
+            .ok();
         }));
 
         cx.notify();
@@ -3510,6 +3529,84 @@ mod tests {
             assert_eq!(graph.hovered_entry_idx, None);
         });
         assert_eq!(selected_sha(&mut *cx), Some(middle));
+    }
+
+    #[gpui::test]
+    async fn test_selected_commit_diff_retries_after_failed_load_and_refresh(
+        cx: &mut TestAppContext,
+    ) {
+        init_test_with_theme(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({
+                ".git": {},
+                "file.txt": "content",
+            }),
+        )
+        .await;
+        let dot_git = Path::new("/project/.git");
+        let [oldest, middle, newest, added] = [1, 2, 3, 4].map(test_oid);
+        fs.set_graph_commits(dot_git, linear_history(&[newest, middle, oldest]));
+        fs.with_git_state(dot_git, true, |state| {
+            state.refs.insert("HEAD".into(), newest.to_string());
+        })
+        .expect("fake repository should exist");
+        fs.set_load_commit_error(dot_git, Some("connection lost".to_string()));
+
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace_weak =
+            multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
+        let git_graph = cx.new_window_entity(|window, cx| {
+            GitGraph::new(project.clone(), workspace_weak, window, cx)
+        });
+        cx.run_until_parked();
+
+        git_graph.update(&mut *cx, |graph, cx| {
+            assert_eq!(graph.graph_data.commits.len(), 3);
+            graph.select_entry(1, cx);
+        });
+        cx.run_until_parked();
+        git_graph.read_with(&*cx, |graph, _| {
+            assert_eq!(graph.selected_commit_sha, Some(middle));
+            assert!(
+                graph.selected_commit_diff.is_none(),
+                "the diff should be missing after its load failed"
+            );
+        });
+
+        // The load works again, and a refresh selects the same commit again.
+        fs.set_load_commit_error(dot_git, None);
+        fs.set_graph_commits(dot_git, linear_history(&[added, newest, middle, oldest]));
+        fs.with_git_state(dot_git, true, |state| {
+            state.refs.insert("HEAD".into(), added.to_string());
+        })
+        .expect("fake repository should exist");
+        project
+            .update(&mut *cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+        git_graph.update_in(&mut *cx, |this, window, cx| {
+            this.render(window, cx);
+        });
+        cx.run_until_parked();
+
+        git_graph.read_with(&*cx, |graph, _| {
+            assert_eq!(graph.selected_entry_idx, Some(2));
+            assert_eq!(graph.selected_commit_sha, Some(middle));
+            assert!(
+                graph.selected_commit_diff.is_some(),
+                "the diff should be loaded again after the refresh"
+            );
+        });
     }
 
     #[gpui::test]
