@@ -7491,6 +7491,7 @@ dependencies = [
  "git_ui",
  "gpui",
  "language",
+ "log",
  "menu",
  "project",
  "rand 0.9.3",

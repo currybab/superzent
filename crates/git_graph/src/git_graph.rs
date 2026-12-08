@@ -853,6 +853,7 @@ pub struct GitGraph {
     log_order: LogOrder,
     selected_commit_diff: Option<CommitDiff>,
     selected_commit_diff_stats: Option<(usize, usize)>,
+    selected_commit_diff_load_failed: bool,
     _commit_diff_task: Option<Task<()>>,
     commit_details_split_state: Entity<SplitState>,
     selected_repo_id: Option<RepositoryId>,
@@ -951,6 +952,7 @@ impl GitGraph {
             graph_canvas_bounds: Rc::new(Cell::new(None)),
             selected_commit_diff: None,
             selected_commit_diff_stats: None,
+            selected_commit_diff_load_failed: false,
             log_source,
             log_order,
             commit_details_split_state: cx.new(|_cx| SplitState::new()),
@@ -979,6 +981,7 @@ impl GitGraph {
         self.selected_commit_sha = None;
         self.selected_commit_diff = None;
         self.selected_commit_diff_stats = None;
+        self.selected_commit_diff_load_failed = false;
         self._commit_diff_task = None;
     }
 
@@ -1255,8 +1258,9 @@ impl GitGraph {
             cx.notify();
         });
 
-        // The same commit selected again after a refresh keeps its loaded details.
-        if self.selected_commit_sha == Some(sha) {
+        // The same commit selected again after a refresh keeps its details, loaded
+        // or still loading. A load that failed is tried again.
+        if self.selected_commit_sha == Some(sha) && !self.selected_commit_diff_load_failed {
             cx.notify();
             return;
         }
@@ -1264,6 +1268,7 @@ impl GitGraph {
         self.selected_commit_sha = Some(sha);
         self.selected_commit_diff = None;
         self.selected_commit_diff_stats = None;
+        self.selected_commit_diff_load_failed = false;
         self.changed_files_scroll_handle
             .scroll_to_item(0, ScrollStrategy::Top);
 
@@ -1274,15 +1279,29 @@ impl GitGraph {
         let diff_receiver = repository.update(cx, |repo, _| repo.load_commit_diff(sha.to_string()));
 
         self._commit_diff_task = Some(cx.spawn(async move |this, cx| {
-            if let Ok(Ok(diff)) = diff_receiver.await {
-                this.update(cx, |this, cx| {
-                    let stats = compute_diff_stats(&diff);
-                    this.selected_commit_diff = Some(diff);
-                    this.selected_commit_diff_stats = Some(stats);
-                    cx.notify();
-                })
-                .ok();
-            }
+            let diff = match diff_receiver.await {
+                Ok(Ok(diff)) => Some(diff),
+                Ok(Err(error)) => {
+                    log::error!("failed to load the changes of commit {sha}: {error:#}");
+                    None
+                }
+                Err(_) => {
+                    log::error!("loading the changes of commit {sha} was canceled");
+                    None
+                }
+            };
+            this.update(cx, |this, cx| {
+                match diff {
+                    Some(diff) => {
+                        let stats = compute_diff_stats(&diff);
+                        this.selected_commit_diff = Some(diff);
+                        this.selected_commit_diff_stats = Some(stats);
+                    }
+                    None => this.selected_commit_diff_load_failed = true,
+                }
+                cx.notify();
+            })
+            .ok();
         }));
 
         cx.notify();
@@ -2102,6 +2121,15 @@ impl GitGraph {
             .into_any_element()
     }
 
+    fn graph_load_error(&self, cx: &App) -> Option<SharedString> {
+        self.get_selected_repository(cx).and_then(|repository| {
+            repository
+                .read(cx)
+                .get_graph_data(self.log_source.clone(), self.log_order)
+                .and_then(|data| data.error.clone())
+        })
+    }
+
     fn commit_count_and_loading_state(&mut self, cx: &mut Context<Self>) -> (usize, bool) {
         match self.graph_data.max_commit_count {
             AllCommitCount::FullyLoaded(count) => (count, false),
@@ -2155,12 +2183,15 @@ impl Render for GitGraph {
         let commit_width_fraction = 0.06;
 
         let (commit_count, is_loading) = self.commit_count_and_loading_state(cx);
+        let error = self.graph_load_error(cx);
 
         let content = if commit_count == 0 {
-            let message = if is_loading {
-                "Loading"
+            let message = if let Some(error) = &error {
+                format!("Error loading: {}", error)
+            } else if is_loading {
+                "Loading".to_string()
             } else {
-                "No commits found"
+                "No commits found".to_string()
             };
             let label = Label::new(message)
                 .color(Color::Muted)
@@ -2172,7 +2203,7 @@ impl Render for GitGraph {
                 .items_center()
                 .justify_center()
                 .child(label)
-                .when(is_loading, |this| {
+                .when(is_loading && error.is_none(), |this| {
                     this.child(self.render_loading_spinner(cx))
                 })
         } else {
@@ -3222,6 +3253,136 @@ mod tests {
         assert!(!is_loading, "empty graph data should stop loading");
     }
 
+    fn linear_history(newest_first: &[Oid]) -> Vec<Arc<InitialGraphCommitData>> {
+        newest_first
+            .iter()
+            .enumerate()
+            .map(|(index, sha)| {
+                Arc::new(InitialGraphCommitData {
+                    sha: *sha,
+                    parents: newest_first.get(index + 1).copied().into_iter().collect(),
+                    ref_names: if index == 0 {
+                        vec!["HEAD".into(), "refs/heads/main".into()]
+                    } else {
+                        Vec::new()
+                    },
+                })
+            })
+            .collect()
+    }
+
+    fn test_oid(byte: u8) -> Oid {
+        Oid::from_bytes(&[byte; 20]).expect("test oid should be valid")
+    }
+
+    #[gpui::test]
+    async fn test_initial_graph_data_propagates_error(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({
+                ".git": {},
+                "file.txt": "content",
+            }),
+        )
+        .await;
+
+        fs.set_graph_error(
+            Path::new("/project/.git"),
+            Some("fatal: bad default revision 'HEAD'".to_string()),
+        );
+
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("should have a repository")
+        });
+
+        repository.update(cx, |repo, cx| {
+            repo.graph_data(
+                crate::LogSource::default(),
+                crate::LogOrder::default(),
+                0..usize::MAX,
+                cx,
+            );
+        });
+
+        cx.run_until_parked();
+
+        let error = repository.read_with(cx, |repo, _| {
+            repo.get_graph_data(crate::LogSource::default(), crate::LogOrder::default())
+                .and_then(|data| data.error.clone())
+        });
+
+        assert!(
+            error.is_some(),
+            "graph data should contain an error after initial_graph_data fails"
+        );
+        let error_message = error.unwrap();
+        assert!(
+            error_message.contains("bad default revision"),
+            "error should contain the git error message, got: {}",
+            error_message
+        );
+    }
+
+    #[gpui::test]
+    async fn test_graph_load_error_is_not_treated_as_empty_repository(cx: &mut TestAppContext) {
+        init_test_with_theme(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({
+                ".git": {},
+                "file.txt": "content",
+            }),
+        )
+        .await;
+        let dot_git = Path::new("/project/.git");
+        fs.set_graph_commits(dot_git, linear_history(&[1, 2].map(test_oid)));
+        fs.set_graph_error(dot_git, Some("fatal: bad object HEAD".to_string()));
+
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace_weak =
+            multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
+        let git_graph = cx.new_window_entity(|window, cx| {
+            GitGraph::new(project.clone(), workspace_weak, window, cx)
+        });
+        cx.run_until_parked();
+
+        git_graph.update(&mut *cx, |graph, cx| {
+            graph.commit_count_and_loading_state(cx);
+        });
+        cx.run_until_parked();
+
+        let (commit_count, is_loading, error) = git_graph.update(&mut *cx, |graph, cx| {
+            let (commit_count, is_loading) = graph.commit_count_and_loading_state(cx);
+            (commit_count, is_loading, graph.graph_load_error(cx))
+        });
+        assert_eq!(commit_count, 0);
+        assert!(
+            !is_loading,
+            "a failed load should not keep showing as loading"
+        );
+        assert_eq!(
+            error.as_ref().map(|error| error.as_ref()),
+            Some("fatal: bad object HEAD"),
+            "a failed load should be reported, not shown as a repository without commits"
+        );
+    }
+
     #[gpui::test]
     async fn test_initial_graph_data_not_cleared_on_initial_loading(cx: &mut TestAppContext) {
         init_test(cx);
@@ -3300,25 +3461,6 @@ mod tests {
     async fn test_selected_commit_follows_its_sha_across_graph_refresh(cx: &mut TestAppContext) {
         init_test_with_theme(cx);
 
-        fn linear_history(newest_first: &[Oid]) -> Vec<Arc<InitialGraphCommitData>> {
-            newest_first
-                .iter()
-                .enumerate()
-                .map(|(index, sha)| {
-                    Arc::new(InitialGraphCommitData {
-                        sha: *sha,
-                        parents: newest_first.get(index + 1).copied().into_iter().collect(),
-                        ref_names: if index == 0 {
-                            vec!["HEAD".into(), "refs/heads/main".into()]
-                        } else {
-                            Vec::new()
-                        },
-                    })
-                })
-                .collect()
-        }
-        let test_oid = |byte: u8| Oid::from_bytes(&[byte; 20]).expect("test oid should be valid");
-
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(
             Path::new("/project"),
@@ -3387,6 +3529,84 @@ mod tests {
             assert_eq!(graph.hovered_entry_idx, None);
         });
         assert_eq!(selected_sha(&mut *cx), Some(middle));
+    }
+
+    #[gpui::test]
+    async fn test_selected_commit_diff_retries_after_failed_load_and_refresh(
+        cx: &mut TestAppContext,
+    ) {
+        init_test_with_theme(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({
+                ".git": {},
+                "file.txt": "content",
+            }),
+        )
+        .await;
+        let dot_git = Path::new("/project/.git");
+        let [oldest, middle, newest, added] = [1, 2, 3, 4].map(test_oid);
+        fs.set_graph_commits(dot_git, linear_history(&[newest, middle, oldest]));
+        fs.with_git_state(dot_git, true, |state| {
+            state.refs.insert("HEAD".into(), newest.to_string());
+        })
+        .expect("fake repository should exist");
+        fs.set_load_commit_error(dot_git, Some("connection lost".to_string()));
+
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace_weak =
+            multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
+        let git_graph = cx.new_window_entity(|window, cx| {
+            GitGraph::new(project.clone(), workspace_weak, window, cx)
+        });
+        cx.run_until_parked();
+
+        git_graph.update(&mut *cx, |graph, cx| {
+            assert_eq!(graph.graph_data.commits.len(), 3);
+            graph.select_entry(1, cx);
+        });
+        cx.run_until_parked();
+        git_graph.read_with(&*cx, |graph, _| {
+            assert_eq!(graph.selected_commit_sha, Some(middle));
+            assert!(
+                graph.selected_commit_diff.is_none(),
+                "the diff should be missing after its load failed"
+            );
+        });
+
+        // The load works again, and a refresh selects the same commit again.
+        fs.set_load_commit_error(dot_git, None);
+        fs.set_graph_commits(dot_git, linear_history(&[added, newest, middle, oldest]));
+        fs.with_git_state(dot_git, true, |state| {
+            state.refs.insert("HEAD".into(), added.to_string());
+        })
+        .expect("fake repository should exist");
+        project
+            .update(&mut *cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+        git_graph.update_in(&mut *cx, |this, window, cx| {
+            this.render(window, cx);
+        });
+        cx.run_until_parked();
+
+        git_graph.read_with(&*cx, |graph, _| {
+            assert_eq!(graph.selected_entry_idx, Some(2));
+            assert_eq!(graph.selected_commit_sha, Some(middle));
+            assert!(
+                graph.selected_commit_diff.is_some(),
+                "the diff should be loaded again after the refresh"
+            );
+        });
     }
 
     #[gpui::test]

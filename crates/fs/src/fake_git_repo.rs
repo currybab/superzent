@@ -55,6 +55,8 @@ pub struct FakeGitRepositoryState {
     pub simulated_commit_data_reader_error: Option<String>,
     pub refs: HashMap<String, String>,
     pub graph_commits: Vec<Arc<InitialGraphCommitData>>,
+    pub simulated_graph_error: Option<String>,
+    pub simulated_load_commit_error: Option<String>,
     pub commit_data: HashMap<Oid, GraphCommitData>,
     pub worktrees: Vec<Worktree>,
     pub stash_entries: git::stash::GitStash,
@@ -78,6 +80,8 @@ impl FakeGitRepositoryState {
             oids: Default::default(),
             remotes: HashMap::default(),
             graph_commits: Vec::new(),
+            simulated_graph_error: None,
+            simulated_load_commit_error: None,
             commit_data: Default::default(),
             worktrees: Vec::new(),
             stash_entries: Default::default(),
@@ -139,7 +143,13 @@ impl GitRepository for FakeGitRepository {
         _commit: String,
         _cx: AsyncApp,
     ) -> BoxFuture<'_, Result<git::repository::CommitDiff>> {
-        async { Ok(git::repository::CommitDiff { files: Vec::new() }) }.boxed()
+        self.with_state_async(false, |state| {
+            if let Some(error) = &state.simulated_load_commit_error {
+                anyhow::bail!("{}", error);
+            }
+            Ok(git::repository::CommitDiff { files: Vec::new() })
+        })
+        .boxed()
     }
 
     fn set_index_text(
@@ -1020,8 +1030,17 @@ impl GitRepository for FakeGitRepository {
         let fs = self.fs.clone();
         let dot_git_path = self.dot_git_path.clone();
         async move {
-            let graph_commits =
-                fs.with_git_state(&dot_git_path, false, |state| state.graph_commits.clone())?;
+            let (graph_commits, simulated_error) =
+                fs.with_git_state(&dot_git_path, false, |state| {
+                    (
+                        state.graph_commits.clone(),
+                        state.simulated_graph_error.clone(),
+                    )
+                })?;
+
+            if let Some(error) = simulated_error {
+                anyhow::bail!("{}", error);
+            }
 
             for chunk in graph_commits.chunks(GRAPH_CHUNK_SIZE) {
                 request_tx.send(chunk.to_vec()).await.ok();
