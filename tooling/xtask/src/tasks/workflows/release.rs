@@ -99,6 +99,7 @@ fn bundle_mac_stable(validate_release_tag: &NamedJob, valid_release_tag: &JobOut
             .runs_on(runners::MAC_DEFAULT)
             .timeout_minutes(360u32)
             .add_env(("CARGO_TARGET_DIR", "target"))
+            .add_env(steps::CARGO_GIT_FETCH_WITH_CLI)
             .add_env(("SUPERZENT_RELEASE_CHANNEL", "stable"))
             .add_env(("SUPERZENT_MACOS_CERTIFICATE", vars::MACOS_CERTIFICATE))
             .add_env((

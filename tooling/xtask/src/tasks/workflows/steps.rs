@@ -176,6 +176,11 @@ pub fn cargo_install_nextest() -> Step<Use> {
     named::uses("taiki-e", "install-action", "nextest")
 }
 
+// The bundle jobs skip `setup_cargo_config` (it would add `-D warnings` to release builds), so they
+// do not get `git-fetch-with-cli` from ci-config.toml. Without it, cargo's built-in git client
+// repeatedly drops the connection while cloning the libyuv submodule on GitHub macOS runners.
+pub const CARGO_GIT_FETCH_WITH_CLI: (&str, &str) = ("CARGO_NET_GIT_FETCH_WITH_CLI", "true");
+
 pub fn setup_cargo_config(platform: Platform) -> Step<Run> {
     match platform {
         Platform::Windows => named::pwsh(indoc::indoc! {r#"
