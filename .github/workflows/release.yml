@@ -33,6 +33,7 @@ jobs:
     runs-on: macos-latest
     env:
       CARGO_TARGET_DIR: target
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
       SUPERZENT_RELEASE_CHANNEL: stable
       SUPERZENT_MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
       SUPERZENT_MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
