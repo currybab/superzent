@@ -16,6 +16,7 @@ jobs:
       (github.event.action == 'synchronize' && contains(github.event.pull_request.labels.*.name, 'run-bundling'))
     runs-on: macos-latest
     env:
+      CARGO_TARGET_DIR: target
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
     steps:
     - name: steps::checkout_repo

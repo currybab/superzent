@@ -44,6 +44,7 @@ fn bundle_mac_aarch64() -> NamedJob {
         name: format!("bundle_mac_{arch}"),
         job: bundle_job(&[])
             .runs_on(runners::MAC_DEFAULT)
+            .add_env(("CARGO_TARGET_DIR", "target"))
             .add_env(steps::CARGO_GIT_FETCH_WITH_CLI)
             .add_step(steps::checkout_repo())
             .add_step(steps::setup_node())
