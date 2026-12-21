@@ -3044,7 +3044,7 @@ impl Project {
             )));
         };
         let mut partial_file_name = destination_file_name.to_os_string();
-        partial_file_name.push(".part");
+        partial_file_name.push(format!(".{:08x}.part", rand::random::<u32>()));
         let partial_path = destination_path.with_file_name(partial_file_name);
 
         let proto_client = remote_client.read(cx).proto_client();
@@ -3069,7 +3069,11 @@ impl Project {
             let _unregister = unregister;
 
             // The content goes to a sibling file first, so that a failed download
-            // leaves whatever was at the destination untouched.
+            // leaves whatever was at the destination untouched. That file is created
+            // exclusively under a name of its own, so that the download never writes
+            // over or removes a file that it did not create.
+            fs.create_file(&partial_path, CreateOptions::default())
+                .await?;
             let download = async {
                 let content = download_content(response, chunks_rx)
                     .boxed()

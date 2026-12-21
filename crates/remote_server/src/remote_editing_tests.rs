@@ -2947,6 +2947,14 @@ async fn test_remote_download_file(cx: &mut TestAppContext, server_cx: &mut Test
         .await
         .unwrap();
 
+    // A file that an earlier version of the download would have used as its
+    // temporary file. The downloads must leave it alone.
+    let unrelated_file = PathBuf::from(path!("/downloads/large.txt.part"));
+    client_fs
+        .write(&unrelated_file, b"unrelated")
+        .await
+        .unwrap();
+
     let large_destination = PathBuf::from(path!("/downloads/large.txt"));
     project
         .update(cx, |project, cx| {
@@ -2991,6 +2999,20 @@ async fn test_remote_download_file(cx: &mut TestAppContext, server_cx: &mut Test
         .await
         .unwrap_err();
     assert!(!client_fs.is_file(&missing_destination).await);
+
+    assert_eq!(client_fs.load(&unrelated_file).await.unwrap(), "unrelated");
+    let mut downloaded_paths = client_fs
+        .read_dir(Path::new(path!("/downloads")))
+        .await
+        .unwrap()
+        .try_collect::<_, _, Vec<_>>()
+        .await
+        .unwrap();
+    downloaded_paths.sort();
+    assert_eq!(
+        downloaded_paths,
+        [empty_destination, large_destination, unrelated_file]
+    );
 }
 
 async fn read_zip_archive(fs: &Arc<dyn Fs>, archive_path: &Path) -> Vec<(String, String)> {
