@@ -249,6 +249,8 @@ pub struct Project {
     downloading_files: Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Vec<u8>>>>>,
 }
 
+const MAX_FILE_NAME_LENGTH: usize = 255;
+
 /// The content of a download: chunks are yielded as they arrive, until all of the
 /// bytes that the response announces have been received.
 fn download_content(
@@ -3043,8 +3045,16 @@ impl Project {
                 "download destination {destination_path:?} has no file name"
             )));
         };
-        let mut partial_file_name = destination_file_name.to_os_string();
-        partial_file_name.push(format!(".{:08x}.part", rand::random::<u32>()));
+        let partial_suffix = format!(".{:08x}.part", rand::random::<u32>());
+        // File names are limited to 255 bytes on the common file systems, so a
+        // destination name close to that limit cannot take the suffix.
+        let mut partial_file_name =
+            if destination_file_name.len() + partial_suffix.len() <= MAX_FILE_NAME_LENGTH {
+                destination_file_name.to_os_string()
+            } else {
+                OsString::from("download")
+            };
+        partial_file_name.push(partial_suffix);
         let partial_path = destination_path.with_file_name(partial_file_name);
 
         let proto_client = remote_client.read(cx).proto_client();
@@ -3062,7 +3072,11 @@ impl Project {
                 downloading_files.lock().remove(&file_id);
             }
         });
-        let response = proto_client.request(build_request(project_id, file_id));
+        // Awaited in a task of its own. The connection handles no further incoming
+        // message until a response has been taken, and the writer below only asks for
+        // content between two writes to disk.
+        let response =
+            cx.background_spawn(proto_client.request(build_request(project_id, file_id)));
         let fs = self.fs.clone();
 
         cx.background_spawn(async move {

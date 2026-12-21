@@ -3605,9 +3605,22 @@ impl ProjectPanel {
             _ => None,
         }
         .unwrap_or_else(|| worktree.root_name_str());
+        // A worktree at the file system root has no name.
+        let archive_name = if archive_name.is_empty() {
+            "archive"
+        } else {
+            archive_name
+        };
+        // On macOS 15 the save dialog drops the last extension of a name like
+        // `data.zip.zip`, which would return a path that the user did not confirm.
+        let suggested_name = if archive_name.to_lowercase().ends_with(".zip") {
+            archive_name.to_string()
+        } else {
+            format!("{archive_name}.zip")
+        };
         Ok(Some(ArchiveSelection {
             worktree_id,
-            suggested_name: format!("{archive_name}.zip"),
+            suggested_name,
             paths,
         }))
     }

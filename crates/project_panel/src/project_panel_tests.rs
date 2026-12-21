@@ -184,6 +184,9 @@ async fn test_download_as_zip_selection(cx: &mut gpui::TestAppContext) {
             "other": {
                 "file_c.txt": "",
             },
+            "data.zip": {
+                "file_e.txt": "",
+            },
         }),
     )
     .await;
@@ -219,6 +222,13 @@ async fn test_download_as_zip_selection(cx: &mut gpui::TestAppContext) {
     assert_eq!(
         archive_selection(&panel, cx).unwrap(),
         Some((vec![rel_path("dir").into()], "dir.zip".to_string()))
+    );
+
+    // A name that already ends in `.zip` does not get the extension a second time.
+    select_path(&panel, "root/data.zip", cx);
+    assert_eq!(
+        archive_selection(&panel, cx).unwrap(),
+        Some((vec![rel_path("data.zip").into()], "data.zip".to_string()))
     );
 
     // The worktree root is archived under the name of the worktree.

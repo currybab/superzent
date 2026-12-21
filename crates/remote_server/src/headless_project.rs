@@ -829,13 +829,19 @@ impl HeadlessProject {
                 this.fs.clone(),
             )
         });
-        let snapshot = worktree_store
-            .read_with(&cx, |store, cx| {
-                store
-                    .worktree_for_id(worktree_id, cx)
-                    .map(|worktree| worktree.read(cx).snapshot())
-            })
+        let worktree = worktree_store
+            .read_with(&cx, |store, cx| store.worktree_for_id(worktree_id, cx))
             .context("worktree not found")?;
+        // A snapshot taken during a scan lacks the directories that are yet to be scanned.
+        let scan_complete = worktree.read_with(&cx, |worktree, _| {
+            worktree
+                .as_local()
+                .map(|local_worktree| local_worktree.scan_complete())
+        });
+        if let Some(scan_complete) = scan_complete {
+            scan_complete.await;
+        }
+        let snapshot = worktree.read_with(&cx, |worktree, _| worktree.snapshot());
 
         let content_size = cx
             .background_spawn(async move {
@@ -1386,6 +1392,9 @@ fn prompt_to_proto(
 }
 
 const DOWNLOAD_CHUNK_SIZE: usize = 1024 * 1024;
+/// Names the top-level archive entry of a worktree that has no name of its own,
+/// which is the case for one rooted at the file system root.
+const UNNAMED_ARCHIVE_ROOT: &str = "archive";
 
 struct ArchiveFile {
     name: String,
@@ -1400,6 +1409,11 @@ fn collect_archive_files(
     let mut files = Vec::new();
     for path in paths {
         let root_name = path.file_name().unwrap_or_else(|| snapshot.root_name_str());
+        let root_name = if root_name.is_empty() {
+            UNNAMED_ARCHIVE_ROOT
+        } else {
+            root_name
+        };
         anyhow::ensure!(
             root_names.insert(root_name),
             "more than one selected entry is named {root_name:?}"
@@ -1467,9 +1481,23 @@ async fn write_archive_file(
 }
 
 fn zip_date_time(mtime: MTime) -> Option<ZipDateTime> {
+    // Converted fallibly, as a file can carry a modification time that chrono cannot
+    // represent, and `DateTime::from(SystemTime)` panics for those.
+    let since_epoch = mtime
+        .timestamp_for_user()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    let date_time = chrono::DateTime::from_timestamp(
+        i64::try_from(since_epoch.as_secs()).ok()?,
+        since_epoch.subsec_nanos(),
+    )?;
+    // The zip format has no way to store years outside of 1980 to 2107. Times far from
+    // that range are dropped before the time zone conversion has to deal with them.
+    if !(1979..=2108).contains(&date_time.year()) {
+        return None;
+    }
     // Zip timestamps carry no time zone and are read as local time.
-    let date_time = chrono::DateTime::<chrono::Local>::from(mtime.timestamp_for_user());
-    // The zip format has no way to store years outside of this range.
+    let date_time = date_time.with_timezone(&chrono::Local);
     if !(1980..=2107).contains(&date_time.year()) {
         return None;
     }

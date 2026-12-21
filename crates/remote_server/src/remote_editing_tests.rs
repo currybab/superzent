@@ -2915,6 +2915,85 @@ async fn test_remote_download_archive_reports_failures(
 }
 
 #[gpui::test]
+async fn test_remote_download_archive_of_unusual_files(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    // Millions of years away, which neither chrono nor the zip format can represent.
+    fs.set_next_mtime(std::time::UNIX_EPOCH + std::time::Duration::from_secs(99_999_999_999_999));
+    fs.insert_tree(path!("/code"), json!({ "far_future.txt": "content" }))
+        .await;
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    let client_fs = project.read_with(cx, |project, _| project.fs().clone());
+    client_fs
+        .create_dir(Path::new(path!("/downloads")))
+        .await
+        .unwrap();
+
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code"), true, cx)
+        })
+        .await
+        .unwrap();
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+    let far_future_archive = PathBuf::from(path!("/downloads/code.zip"));
+    project
+        .update(cx, |project, cx| {
+            project.download_archive(
+                worktree_id,
+                vec![RelPath::empty().into()],
+                far_future_archive.clone(),
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        read_zip_archive(&client_fs, &far_future_archive).await,
+        [("code/far_future.txt".to_string(), "content".to_string())]
+    );
+
+    // A worktree at the file system root has no name to archive its entries under.
+    let (root_worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/"), true, cx)
+        })
+        .await
+        .unwrap();
+    let root_worktree_id = root_worktree.read_with(cx, |worktree, _| worktree.id());
+    let root_archive = PathBuf::from(path!("/downloads/root.zip"));
+    project
+        .update(cx, |project, cx| {
+            project.download_archive(
+                root_worktree_id,
+                vec![RelPath::empty().into()],
+                root_archive.clone(),
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    let root_archive_names = read_zip_archive(&client_fs, &root_archive)
+        .await
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect::<Vec<_>>();
+    assert!(
+        root_archive_names.contains(&"archive/code/far_future.txt".to_string()),
+        "unexpected names: {root_archive_names:?}"
+    );
+    assert!(
+        root_archive_names
+            .iter()
+            .all(|name| name.starts_with("archive/")),
+        "unexpected names: {root_archive_names:?}"
+    );
+}
+
+#[gpui::test]
 async fn test_remote_download_file(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
     // Larger than two transfer chunks, so the content arrives in several messages.
     let large_content = (0..2_500_000u32)
