@@ -11,8 +11,19 @@ message DownloadFileByPath {
   uint64 file_id = 4;
 }
 
+// Requests a zip archive of the given worktree entries, leaving out ignored
+// files. The archive arrives as `CreateFileForPeer` chunks for `file_id`.
+message DownloadArchive {
+  uint64 project_id = 1;
+  uint64 worktree_id = 2;
+  repeated string paths = 3;
+  uint64 file_id = 4;
+}
+
 message DownloadFileResponse {
   uint64 file_id = 1;
+  // Total number of bytes sent as chunks for `file_id`.
+  uint64 content_size = 2;
 }
 
 message CreateFileForPeer {

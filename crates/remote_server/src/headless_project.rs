@@ -1,4 +1,8 @@
 use anyhow::{Context as _, Result, anyhow};
+use async_zip::{
+    Compression, ZipDateTime, ZipDateTimeBuilder, ZipEntryBuilder, base::write::ZipFileWriter,
+};
+use chrono::{Datelike as _, Timelike as _};
 use client::ProjectId;
 use collections::HashMap;
 use collections::HashSet;
@@ -7,7 +11,8 @@ use lsp::LanguageServerId;
 
 use extension::ExtensionHostProxy;
 use extension_host::headless_host::HeadlessExtensionStore;
-use fs::Fs;
+use fs::{Fs, MTime};
+use futures::AsyncWrite;
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, PromptLevel};
 use http_client::HttpClient;
 use language::{Buffer, BufferEvent, LanguageRegistry, proto::serialize_operation};
@@ -36,12 +41,15 @@ use smol::process::Child;
 
 use settings::initial_server_settings_content;
 use std::{
+    io,
     num::NonZeroU64,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    task::Poll,
     time::Instant,
 };
 use sysinfo::{ProcessRefreshKind, RefreshKind, System, UpdateKind};
@@ -308,6 +316,7 @@ impl HeadlessProject {
         session.add_entity_request_handler(Self::handle_trust_worktrees);
         session.add_entity_request_handler(Self::handle_restrict_worktrees);
         session.add_entity_request_handler(Self::handle_download_file_by_path);
+        session.add_entity_request_handler(Self::handle_download_archive);
 
         session.add_entity_message_handler(Self::handle_find_search_candidates_cancel);
         session.add_entity_request_handler(BufferStore::handle_update_buffer);
@@ -792,7 +801,60 @@ impl HeadlessProject {
             "handle_download_file_by_path: returning file_id={}",
             file_id
         );
-        Ok(proto::DownloadFileResponse { file_id })
+        Ok(proto::DownloadFileResponse {
+            file_id,
+            content_size: content.len() as u64,
+        })
+    }
+
+    pub async fn handle_download_archive(
+        this: Entity<Self>,
+        message: TypedEnvelope<proto::DownloadArchive>,
+        cx: AsyncApp,
+    ) -> Result<proto::DownloadFileResponse> {
+        let worktree_id = WorktreeId::from_proto(message.payload.worktree_id);
+        let project_id = message.payload.project_id;
+        let file_id = message.payload.file_id;
+        let paths = message
+            .payload
+            .paths
+            .iter()
+            .map(|path| RelPath::from_proto(path))
+            .collect::<Result<Vec<_>>>()?;
+
+        let (worktree_store, session, fs) = this.read_with(&cx, |this, _| {
+            (
+                this.worktree_store.clone(),
+                this.session.clone(),
+                this.fs.clone(),
+            )
+        });
+        let snapshot = worktree_store
+            .read_with(&cx, |store, cx| {
+                store
+                    .worktree_for_id(worktree_id, cx)
+                    .map(|worktree| worktree.read(cx).snapshot())
+            })
+            .context("worktree not found")?;
+
+        let content_size = cx
+            .background_spawn(async move {
+                let files = collect_archive_files(&snapshot, &paths)?;
+                let mut archive =
+                    ZipFileWriter::new(DownloadChunkWriter::new(session, project_id, file_id));
+                for file in &files {
+                    write_archive_file(&mut archive, fs.as_ref(), file).await?;
+                }
+                let mut chunk_writer = archive.close().await.context("finishing the archive")?;
+                chunk_writer.send_buffered_chunk()?;
+                anyhow::Ok(chunk_writer.content_size)
+            })
+            .await?;
+
+        Ok(proto::DownloadFileResponse {
+            file_id,
+            content_size,
+        })
     }
 
     pub async fn handle_open_new_buffer(
@@ -1320,5 +1382,171 @@ fn prompt_to_proto(
         PromptLevel::Critical => proto::language_server_prompt_request::Level::Critical(
             proto::language_server_prompt_request::Critical {},
         ),
+    }
+}
+
+const DOWNLOAD_CHUNK_SIZE: usize = 1024 * 1024;
+
+struct ArchiveFile {
+    name: String,
+    abs_path: PathBuf,
+}
+
+fn collect_archive_files(
+    snapshot: &worktree::Snapshot,
+    paths: &[Arc<RelPath>],
+) -> Result<Vec<ArchiveFile>> {
+    let mut root_names = HashSet::default();
+    let mut files = Vec::new();
+    for path in paths {
+        let root_name = path.file_name().unwrap_or_else(|| snapshot.root_name_str());
+        anyhow::ensure!(
+            root_names.insert(root_name),
+            "more than one selected entry is named {root_name:?}"
+        );
+
+        let mut traversal = snapshot.traverse_from_path(true, false, false, path);
+        while let Some(entry) = traversal.entry() {
+            let Ok(relative_path) = entry.path.strip_prefix(path) else {
+                break;
+            };
+            // Reading a fifo would block until something writes to it.
+            if !entry.is_ignored && !entry.is_external && !entry.is_fifo {
+                let name = if relative_path.is_empty() {
+                    root_name.to_string()
+                } else {
+                    format!("{root_name}/{}", relative_path.as_unix_str())
+                };
+                files.push(ArchiveFile {
+                    name,
+                    abs_path: snapshot.absolutize(&entry.path),
+                });
+            }
+            traversal.advance();
+        }
+    }
+    anyhow::ensure!(
+        !files.is_empty(),
+        "no files to archive: the selection is empty or ignored"
+    );
+    Ok(files)
+}
+
+async fn write_archive_file(
+    archive: &mut ZipFileWriter<DownloadChunkWriter>,
+    fs: &dyn Fs,
+    file: &ArchiveFile,
+) -> Result<()> {
+    let metadata = fs
+        .metadata(&file.abs_path)
+        .await
+        .with_context(|| format!("reading metadata of {:?}", file.abs_path))?
+        .with_context(|| format!("{:?} no longer exists", file.abs_path))?;
+    let content = fs
+        .load_bytes(&file.abs_path)
+        .await
+        .with_context(|| format!("reading {:?}", file.abs_path))?;
+
+    // Regular file type bits included, as other zip tools write them.
+    let permissions = if metadata.is_executable {
+        0o100755
+    } else {
+        0o100644
+    };
+    let entry = ZipEntryBuilder::new(file.name.clone().into(), Compression::Deflate)
+        .unix_permissions(permissions);
+    let entry = match zip_date_time(metadata.mtime) {
+        Some(date_time) => entry.last_modification_date(date_time),
+        None => entry,
+    };
+    archive
+        .write_entry_whole(entry, &content)
+        .await
+        .with_context(|| format!("adding {:?} to the archive", file.name))?;
+    Ok(())
+}
+
+fn zip_date_time(mtime: MTime) -> Option<ZipDateTime> {
+    // Zip timestamps carry no time zone and are read as local time.
+    let date_time = chrono::DateTime::<chrono::Local>::from(mtime.timestamp_for_user());
+    // The zip format has no way to store years outside of this range.
+    if !(1980..=2107).contains(&date_time.year()) {
+        return None;
+    }
+    Some(
+        ZipDateTimeBuilder::new()
+            .year(date_time.year())
+            .month(date_time.month())
+            .day(date_time.day())
+            .hour(date_time.hour())
+            .minute(date_time.minute())
+            .second(date_time.second())
+            .build(),
+    )
+}
+
+/// Sends everything written to it to the client, as chunks of the download `file_id`.
+struct DownloadChunkWriter {
+    session: AnyProtoClient,
+    project_id: u64,
+    file_id: u64,
+    buffer: Vec<u8>,
+    content_size: u64,
+}
+
+impl DownloadChunkWriter {
+    fn new(session: AnyProtoClient, project_id: u64, file_id: u64) -> Self {
+        Self {
+            session,
+            project_id,
+            file_id,
+            buffer: Vec::with_capacity(DOWNLOAD_CHUNK_SIZE),
+            content_size: 0,
+        }
+    }
+
+    fn send_buffered_chunk(&mut self) -> Result<()> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        let data = std::mem::replace(&mut self.buffer, Vec::with_capacity(DOWNLOAD_CHUNK_SIZE));
+        self.content_size += data.len() as u64;
+        self.session.send(proto::CreateFileForPeer {
+            project_id: self.project_id,
+            peer_id: Some(REMOTE_SERVER_PEER_ID),
+            variant: Some(proto::create_file_for_peer::Variant::Chunk(
+                proto::FileChunk {
+                    file_id: self.file_id,
+                    data,
+                },
+            )),
+        })
+    }
+}
+
+impl AsyncWrite for DownloadChunkWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let written = buf.len().min(DOWNLOAD_CHUNK_SIZE - self.buffer.len());
+        self.buffer.extend_from_slice(&buf[..written]);
+        if self.buffer.len() == DOWNLOAD_CHUNK_SIZE {
+            self.send_buffered_chunk().map_err(io::Error::other)?;
+        }
+        Poll::Ready(Ok(written))
+    }
+
+    // Flushing keeps the data buffered, so that the archive is sent as full-sized chunks.
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(
+        mut self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Ready(self.send_buffered_chunk().map_err(io::Error::other))
     }
 }
