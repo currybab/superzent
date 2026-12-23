@@ -480,7 +480,8 @@ message Envelope {
     GetCommitData get_commit_data = 447;
     GetCommitDataResponse get_commit_data_response = 448;
     GetInitialGraphData get_initial_graph_data = 451;
-    GetInitialGraphDataResponse get_initial_graph_data_response = 452; // current max
+    GetInitialGraphDataResponse get_initial_graph_data_response = 452;
+    DownloadArchive download_archive = 453; // current max
   }
 
   reserved 87 to 88;

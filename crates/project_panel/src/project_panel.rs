@@ -260,6 +260,12 @@ impl EditState {
     }
 }
 
+struct ArchiveSelection {
+    worktree_id: WorktreeId,
+    paths: Vec<Arc<RelPath>>,
+    suggested_name: String,
+}
+
 #[derive(Clone, Debug)]
 enum ClipboardEntry {
     Copied(BTreeSet<SelectedEntry>),
@@ -384,6 +390,8 @@ actions!(
         Paste,
         /// Downloads the selected remote file
         DownloadFromRemote,
+        /// Downloads the selected remote entries as a zip archive, leaving out ignored files.
+        DownloadAsZip,
         /// Renames the selected file or directory.
         Rename,
         /// Opens the selected file in the editor.
@@ -1288,6 +1296,9 @@ impl ProjectPanel {
                             .when(is_remote, |menu| {
                                 menu.separator()
                                     .action("Download...", Box::new(DownloadFromRemote))
+                                    .when(is_dir, |menu| {
+                                        menu.action("Download as Zip...", Box::new(DownloadAsZip))
+                                    })
                             })
                             .separator()
                             .action("Copy Path", Box::new(zed_actions::workspace::CopyPath))
@@ -3426,6 +3437,8 @@ impl ProjectPanel {
                         })
                         .ok();
 
+                    let mut failed_files = 0;
+                    let mut first_error = None;
                     for (index, (worktree_id, entry_path, relative_path)) in
                         files_to_download.into_iter().enumerate()
                     {
@@ -3447,33 +3460,43 @@ impl ProjectPanel {
                             .ok();
 
                         let destination_path = dest_dir.join(&relative_path);
-
-                        // Create parent directories if needed
-                        if let Some(parent) = destination_path.parent() {
-                            if !parent.exists() {
-                                fs.create_dir(parent).await.log_err();
+                        let download = async {
+                            if let Some(parent) = destination_path.parent() {
+                                fs.create_dir(parent).await?;
                             }
-                        }
-
-                        let download_task = this.update(cx, |this, cx| {
-                            let project = this.project.clone();
-                            project.update(cx, |project, cx| {
-                                project.download_file(worktree_id, entry_path, destination_path, cx)
-                            })
-                        });
-                        if let Ok(task) = download_task {
-                            task.await.log_err();
+                            this.update(cx, |this, cx| {
+                                this.project.update(cx, |project, cx| {
+                                    project.download_file(
+                                        worktree_id,
+                                        entry_path,
+                                        destination_path.clone(),
+                                        cx,
+                                    )
+                                })
+                            })?
+                            .await
+                        };
+                        if let Err(error) = download.await {
+                            log::error!("failed to download {relative_path:?}: {error:#}");
+                            failed_files += 1;
+                            first_error.get_or_insert(error);
                         }
                     }
 
-                    // Show completion toast
+                    let completion_message = match first_error {
+                        None => format!("Downloaded {} files", total_files),
+                        Some(error) => format!(
+                            "Downloaded {} of {} files. {} failed, the first with: {:#}",
+                            total_files - failed_files,
+                            total_files,
+                            failed_files,
+                            error
+                        ),
+                    };
                     workspace
                         .update(cx, |workspace, cx| {
                             workspace.show_toast(
-                                workspace::Toast::new(
-                                    notification_id.clone(),
-                                    format!("Downloaded {} files", total_files),
-                                ),
+                                workspace::Toast::new(notification_id.clone(), completion_message),
                                 cx,
                             );
                         })
@@ -3482,6 +3505,124 @@ impl ProjectPanel {
             }
         })
         .detach();
+    }
+
+    fn download_as_zip(&mut self, _: &DownloadAsZip, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = self.workspace.clone();
+        let notification_id =
+            workspace::notifications::NotificationId::Named("download-progress".into());
+        let ArchiveSelection {
+            worktree_id,
+            paths,
+            suggested_name,
+        } = match self.archive_selection(cx) {
+            Ok(Some(selection)) => selection,
+            Ok(None) => return,
+            Err(error) => {
+                workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.show_toast(
+                            workspace::Toast::new(notification_id, format!("{error:#}")),
+                            cx,
+                        );
+                    })
+                    .log_err();
+                return;
+            }
+        };
+        let destination = cx.prompt_for_new_path(util::paths::home_dir(), Some(&suggested_name));
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(destination_path) = destination.await?? else {
+                return anyhow::Ok(());
+            };
+            let file_name = destination_path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_toast(
+                    workspace::Toast::new(
+                        notification_id.clone(),
+                        format!("Downloading {file_name}..."),
+                    ),
+                    cx,
+                );
+            })?;
+
+            let download = this
+                .update(cx, |this, cx| {
+                    this.project.update(cx, |project, cx| {
+                        project.download_archive(worktree_id, paths, destination_path, cx)
+                    })
+                })?
+                .await;
+            let completion_message = match download {
+                Ok(()) => format!("Downloaded {file_name}"),
+                Err(error) => format!("Failed to download {file_name}: {error:#}"),
+            };
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_toast(
+                    workspace::Toast::new(notification_id, completion_message),
+                    cx,
+                );
+            })?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn archive_selection(&self, cx: &App) -> Result<Option<ArchiveSelection>> {
+        let entries = self.effective_entries();
+        let Some(worktree_id) = entries.first().map(|entry| entry.worktree_id) else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            entries.iter().all(|entry| entry.worktree_id == worktree_id),
+            "Download as Zip needs the selected entries to be in one project folder"
+        );
+        let Some(worktree) = self.project.read(cx).worktree_for_id(worktree_id, cx) else {
+            return Ok(None);
+        };
+        let worktree = worktree.read(cx);
+        let selected_paths = entries
+            .iter()
+            .filter_map(|entry| Some(worktree.entry_for_id(entry.entry_id)?.path.clone()))
+            .collect::<Vec<_>>();
+        // A selected directory already brings in everything beneath it.
+        let paths = selected_paths
+            .iter()
+            .filter(|path| {
+                !selected_paths
+                    .iter()
+                    .any(|other| other != *path && path.starts_with(other))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let archive_name = match paths.as_slice() {
+            [] => return Ok(None),
+            [path] => path.file_name(),
+            _ => None,
+        }
+        .unwrap_or_else(|| worktree.root_name_str());
+        // A worktree at the file system root has no name.
+        let archive_name = if archive_name.is_empty() {
+            "archive"
+        } else {
+            archive_name
+        };
+        // On macOS 15 the save dialog drops the last extension of a name like
+        // `data.zip.zip`, which would return a path that the user did not confirm.
+        let suggested_name = if archive_name.to_lowercase().ends_with(".zip") {
+            archive_name.to_string()
+        } else {
+            format!("{archive_name}.zip")
+        };
+        Ok(Some(ArchiveSelection {
+            worktree_id,
+            suggested_name,
+            paths,
+        }))
     }
 
     fn duplicate(&mut self, _: &Duplicate, window: &mut Window, cx: &mut Context<Self>) {
@@ -6675,6 +6816,7 @@ impl Render for ProjectPanel {
                 .when(project.is_via_remote_server(), |el| {
                     el.on_action(cx.listener(Self::open_in_terminal))
                         .on_action(cx.listener(Self::download_from_remote))
+                        .on_action(cx.listener(Self::download_as_zip))
                 })
                 .track_focus(&self.focus_handle(cx))
                 .child(

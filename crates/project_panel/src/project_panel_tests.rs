@@ -168,6 +168,114 @@ async fn test_opening_file(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_download_as_zip_selection(cx: &mut gpui::TestAppContext) {
+    init_test_with_editor(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "dir": {
+                "nested": {
+                    "file_a.txt": "",
+                },
+                "file_b.txt": "",
+            },
+            "other": {
+                "file_c.txt": "",
+            },
+            "data.zip": {
+                "file_e.txt": "",
+            },
+        }),
+    )
+    .await;
+    fs.insert_tree(path!("/second"), json!({ "file_d.txt": "" }))
+        .await;
+
+    let project = Project::test(
+        fs.clone(),
+        [path!("/root").as_ref(), path!("/second").as_ref()],
+        cx,
+    )
+    .await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, ProjectPanel::new);
+    cx.run_until_parked();
+    toggle_expand_dir(&panel, "root/dir", cx);
+    toggle_expand_dir(&panel, "root/dir/nested", cx);
+    toggle_expand_dir(&panel, "root/other", cx);
+
+    let archive_selection = |panel: &Entity<ProjectPanel>, cx: &mut VisualTestContext| {
+        panel.read_with(cx, |panel, cx| {
+            panel.archive_selection(cx).map(|selection| {
+                selection.map(|selection| (selection.paths, selection.suggested_name))
+            })
+        })
+    };
+
+    select_path(&panel, "root/dir", cx);
+    assert_eq!(
+        archive_selection(&panel, cx).unwrap(),
+        Some((vec![rel_path("dir").into()], "dir.zip".to_string()))
+    );
+
+    // A name that already ends in `.zip` does not get the extension a second time.
+    select_path(&panel, "root/data.zip", cx);
+    assert_eq!(
+        archive_selection(&panel, cx).unwrap(),
+        Some((vec![rel_path("data.zip").into()], "data.zip".to_string()))
+    );
+
+    // The worktree root is archived under the name of the worktree.
+    select_path(&panel, "root", cx);
+    assert_eq!(
+        archive_selection(&panel, cx).unwrap(),
+        Some((vec![rel_path("").into()], "root.zip".to_string()))
+    );
+
+    // Entries inside of a selected directory are not listed a second time.
+    panel.update(cx, |panel, _| panel.marked_entries.clear());
+    select_path_with_mark(&panel, "root/dir", cx);
+    select_path_with_mark(&panel, "root/dir/nested/file_a.txt", cx);
+    select_path_with_mark(&panel, "root/other/file_c.txt", cx);
+    assert_eq!(
+        archive_selection(&panel, cx).unwrap(),
+        Some((
+            vec![rel_path("dir").into(), rel_path("other/file_c.txt").into()],
+            "root.zip".to_string()
+        ))
+    );
+
+    select_path_with_mark(&panel, "second/file_d.txt", cx);
+    assert!(archive_selection(&panel, cx).is_err());
+
+    // Without a remote project the download fails, and the failure is shown.
+    panel.update(cx, |panel, _| panel.marked_entries.clear());
+    select_path(&panel, "root/dir", cx);
+    panel.update_in(cx, |panel, window, cx| {
+        panel.download_as_zip(&DownloadAsZip, window, cx)
+    });
+    cx.run_until_parked();
+    assert!(cx.did_prompt_for_new_path());
+    cx.simulate_new_path_selection(|_| Some(PathBuf::from(path!("/downloads/dir.zip"))));
+    cx.run_until_parked();
+    assert!(!fs.is_file(Path::new(path!("/downloads/dir.zip"))).await);
+    workspace.read_with(cx, |workspace, _| {
+        assert_eq!(
+            workspace.notification_ids(),
+            vec![workspace::notifications::NotificationId::Named(
+                "download-progress".into()
+            )]
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_copy_relative_path_copies_marked_entries(cx: &mut gpui::TestAppContext) {
     init_test_with_editor(cx);
 

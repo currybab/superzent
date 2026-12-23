@@ -43,7 +43,11 @@ use std::{
     sync::Arc,
 };
 use unindent::Unindent as _;
-use util::{path, paths::PathMatcher, rel_path::rel_path};
+use util::{
+    path,
+    paths::PathMatcher,
+    rel_path::{RelPath, rel_path},
+};
 
 #[gpui::test]
 async fn test_basic_remote_editing(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
@@ -2713,6 +2717,406 @@ async fn test_remote_external_agent_server(
             ]))
         }
     );
+}
+
+#[gpui::test]
+async fn test_remote_download_archive_excludes_ignored_files(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    // 2024-07-03, far enough from a year boundary to read the same in any time zone.
+    fs.set_next_mtime(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_720_000_000));
+    fs.insert_tree(
+        path!("/code"),
+        json!({
+            "project1": {
+                ".git": {
+                    "HEAD": "ref: refs/heads/main",
+                },
+                ".gitignore": "target\n*.log\n",
+                "README.md": "# project 1",
+                "debug.log": "ignored log",
+                "src": {
+                    "lib.rs": "fn one() -> usize { 1 }",
+                    "trace.log": "ignored nested log",
+                    "nested": {
+                        "empty.rs": "",
+                    },
+                },
+                "target": {
+                    "debug": {
+                        "app": "binary",
+                    },
+                },
+            },
+        }),
+    )
+    .await;
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project1"), true, cx)
+        })
+        .await
+        .unwrap();
+    cx.executor().run_until_parked();
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+    let client_fs = project.read_with(cx, |project, _| project.fs().clone());
+
+    let whole_project_archive = PathBuf::from(path!("/downloads/project1.zip"));
+    client_fs
+        .create_dir(Path::new(path!("/downloads")))
+        .await
+        .unwrap();
+    project
+        .update(cx, |project, cx| {
+            project.download_archive(
+                worktree_id,
+                vec![RelPath::empty().into()],
+                whole_project_archive.clone(),
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        read_zip_archive(&client_fs, &whole_project_archive).await,
+        vec![
+            (
+                "project1/.gitignore".to_string(),
+                "target\n*.log\n".to_string()
+            ),
+            ("project1/README.md".to_string(), "# project 1".to_string()),
+            (
+                "project1/src/lib.rs".to_string(),
+                "fn one() -> usize { 1 }".to_string()
+            ),
+            ("project1/src/nested/empty.rs".to_string(), String::new()),
+        ]
+    );
+
+    let archive_reader = async_zip::base::read::mem::ZipFileReader::new(
+        client_fs.load_bytes(&whole_project_archive).await.unwrap(),
+    )
+    .await
+    .unwrap();
+    for entry in archive_reader.file().entries() {
+        assert_eq!(entry.last_modification_date().year(), 2024);
+        assert_eq!(entry.unix_permissions(), Some(0o100644));
+    }
+
+    let selected_entries_archive = PathBuf::from(path!("/downloads/selection.zip"));
+    project
+        .update(cx, |project, cx| {
+            project.download_archive(
+                worktree_id,
+                vec![rel_path("src").into(), rel_path("README.md").into()],
+                selected_entries_archive.clone(),
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        read_zip_archive(&client_fs, &selected_entries_archive).await,
+        vec![
+            ("README.md".to_string(), "# project 1".to_string()),
+            (
+                "src/lib.rs".to_string(),
+                "fn one() -> usize { 1 }".to_string()
+            ),
+            ("src/nested/empty.rs".to_string(), String::new()),
+        ]
+    );
+}
+
+#[gpui::test]
+async fn test_remote_download_archive_reports_failures(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code"),
+        json!({
+            "project1": {
+                ".git": {},
+                ".gitignore": "target\n",
+                "a": {
+                    "src": {
+                        "lib.rs": "a",
+                    },
+                },
+                "b": {
+                    "src": {
+                        "lib.rs": "b",
+                    },
+                },
+                "target": {
+                    "app": "binary",
+                },
+            },
+        }),
+    )
+    .await;
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project1"), true, cx)
+        })
+        .await
+        .unwrap();
+    cx.executor().run_until_parked();
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+    let client_fs = project.read_with(cx, |project, _| project.fs().clone());
+    client_fs
+        .create_dir(Path::new(path!("/downloads")))
+        .await
+        .unwrap();
+
+    let only_ignored_archive = PathBuf::from(path!("/downloads/target.zip"));
+    let error = project
+        .update(cx, |project, cx| {
+            project.download_archive(
+                worktree_id,
+                vec![rel_path("target").into()],
+                only_ignored_archive.clone(),
+                cx,
+            )
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("no files to archive"),
+        "unexpected error: {error:#}"
+    );
+    assert!(!client_fs.is_file(&only_ignored_archive).await);
+
+    let duplicate_names_archive = PathBuf::from(path!("/downloads/src.zip"));
+    let error = project
+        .update(cx, |project, cx| {
+            project.download_archive(
+                worktree_id,
+                vec![rel_path("a/src").into(), rel_path("b/src").into()],
+                duplicate_names_archive.clone(),
+                cx,
+            )
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("more than one selected entry is named"),
+        "unexpected error: {error:#}"
+    );
+    assert!(!client_fs.is_file(&duplicate_names_archive).await);
+}
+
+#[gpui::test]
+async fn test_remote_download_archive_of_unusual_files(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    // Millions of years away, which neither chrono nor the zip format can represent.
+    fs.set_next_mtime(std::time::UNIX_EPOCH + std::time::Duration::from_secs(99_999_999_999_999));
+    fs.insert_tree(path!("/code"), json!({ "far_future.txt": "content" }))
+        .await;
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    let client_fs = project.read_with(cx, |project, _| project.fs().clone());
+    client_fs
+        .create_dir(Path::new(path!("/downloads")))
+        .await
+        .unwrap();
+
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code"), true, cx)
+        })
+        .await
+        .unwrap();
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+    let far_future_archive = PathBuf::from(path!("/downloads/code.zip"));
+    project
+        .update(cx, |project, cx| {
+            project.download_archive(
+                worktree_id,
+                vec![RelPath::empty().into()],
+                far_future_archive.clone(),
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        read_zip_archive(&client_fs, &far_future_archive).await,
+        [("code/far_future.txt".to_string(), "content".to_string())]
+    );
+
+    // A worktree at the file system root has no name to archive its entries under.
+    let (root_worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/"), true, cx)
+        })
+        .await
+        .unwrap();
+    let root_worktree_id = root_worktree.read_with(cx, |worktree, _| worktree.id());
+    let root_archive = PathBuf::from(path!("/downloads/root.zip"));
+    project
+        .update(cx, |project, cx| {
+            project.download_archive(
+                root_worktree_id,
+                vec![RelPath::empty().into()],
+                root_archive.clone(),
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    let root_archive_names = read_zip_archive(&client_fs, &root_archive)
+        .await
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect::<Vec<_>>();
+    assert!(
+        root_archive_names.contains(&"archive/code/far_future.txt".to_string()),
+        "unexpected names: {root_archive_names:?}"
+    );
+    assert!(
+        root_archive_names
+            .iter()
+            .all(|name| name.starts_with("archive/")),
+        "unexpected names: {root_archive_names:?}"
+    );
+}
+
+#[gpui::test]
+async fn test_remote_download_file(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    // Larger than two transfer chunks, so the content arrives in several messages.
+    let large_content = (0..2_500_000u32)
+        .map(|index| char::from(b'a' + (index % 23) as u8))
+        .collect::<String>();
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code"),
+        json!({
+            "project1": {
+                "large.txt": large_content.clone(),
+                "empty.txt": "",
+            },
+        }),
+    )
+    .await;
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project1"), true, cx)
+        })
+        .await
+        .unwrap();
+    cx.executor().run_until_parked();
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+    let client_fs = project.read_with(cx, |project, _| project.fs().clone());
+    client_fs
+        .create_dir(Path::new(path!("/downloads")))
+        .await
+        .unwrap();
+
+    // A file that an earlier version of the download would have used as its
+    // temporary file. The downloads must leave it alone.
+    let unrelated_file = PathBuf::from(path!("/downloads/large.txt.part"));
+    client_fs
+        .write(&unrelated_file, b"unrelated")
+        .await
+        .unwrap();
+
+    let large_destination = PathBuf::from(path!("/downloads/large.txt"));
+    project
+        .update(cx, |project, cx| {
+            project.download_file(
+                worktree_id,
+                rel_path("large.txt").into(),
+                large_destination.clone(),
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        client_fs.load(&large_destination).await.unwrap(),
+        large_content
+    );
+
+    let empty_destination = PathBuf::from(path!("/downloads/empty.txt"));
+    project
+        .update(cx, |project, cx| {
+            project.download_file(
+                worktree_id,
+                rel_path("empty.txt").into(),
+                empty_destination.clone(),
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(client_fs.load(&empty_destination).await.unwrap(), "");
+
+    let missing_destination = PathBuf::from(path!("/downloads/missing.txt"));
+    project
+        .update(cx, |project, cx| {
+            project.download_file(
+                worktree_id,
+                rel_path("missing.txt").into(),
+                missing_destination.clone(),
+                cx,
+            )
+        })
+        .await
+        .unwrap_err();
+    assert!(!client_fs.is_file(&missing_destination).await);
+
+    assert_eq!(client_fs.load(&unrelated_file).await.unwrap(), "unrelated");
+    let mut downloaded_paths = client_fs
+        .read_dir(Path::new(path!("/downloads")))
+        .await
+        .unwrap()
+        .try_collect::<_, _, Vec<_>>()
+        .await
+        .unwrap();
+    downloaded_paths.sort();
+    assert_eq!(
+        downloaded_paths,
+        [empty_destination, large_destination, unrelated_file]
+    );
+}
+
+async fn read_zip_archive(fs: &Arc<dyn Fs>, archive_path: &Path) -> Vec<(String, String)> {
+    let archive = fs.load_bytes(archive_path).await.unwrap();
+    let reader = async_zip::base::read::mem::ZipFileReader::new(archive)
+        .await
+        .unwrap();
+    let mut files = Vec::new();
+    for index in 0..reader.file().entries().len() {
+        let mut entry_reader = reader.reader_with_entry(index).await.unwrap();
+        let name = entry_reader
+            .entry()
+            .filename()
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut content = String::new();
+        entry_reader
+            .read_to_string_checked(&mut content)
+            .await
+            .unwrap();
+        files.push((name, content));
+    }
+    files.sort();
+    files
 }
 
 pub async fn init_test(
