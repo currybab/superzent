@@ -17460,7 +17460,7 @@ dependencies = [
 
 [[package]]
 name = "superzent"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "acp_thread",
  "acp_tools",
