@@ -61,6 +61,10 @@ function assetNameFromQuery(searchParams) {
     if (os === "linux" && arch === "aarch64") {
       return "superzent-remote-server-linux-aarch64.gz";
     }
+
+    if (os === "macos" && arch === "aarch64") {
+      return "superzent-remote-server-macos-aarch64.gz";
+    }
   }
 
   return null;
