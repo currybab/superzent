@@ -34,7 +34,7 @@ use menu::{Confirm, SelectFirst, SelectLast, SelectNext, SelectPrevious};
 use notifications::status_toast::{StatusToast, ToastIcon};
 use project::{
     Entry, EntryKind, Fs, GitEntry, GitEntryRef, GitTraversal, Project, ProjectEntryId,
-    ProjectPath, Worktree, WorktreeId,
+    ProjectPath, SkippedArchiveEntries, Worktree, WorktreeId,
     git_store::{
         GitStoreEvent, RepositoryEvent, RepositorySnapshot, git_traversal::ChildEntriesGitIter,
     },
@@ -264,6 +264,21 @@ struct ArchiveSelection {
     worktree_id: WorktreeId,
     paths: Vec<Arc<RelPath>>,
     suggested_name: String,
+}
+
+fn archive_completion_message(file_name: &str, skipped_entries: &SkippedArchiveEntries) -> String {
+    let SkippedArchiveEntries { count, first_error } = skipped_entries;
+    let first_error = first_error.as_deref().unwrap_or("unknown error");
+    match count {
+        0 => format!("Downloaded {file_name}"),
+        1 => {
+            format!("Downloaded {file_name}. Skipped 1 item that could not be read: {first_error}")
+        }
+        _ => format!(
+            "Downloaded {file_name}. Skipped {count} items that could not be read, \
+             the first with: {first_error}"
+        ),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -3558,7 +3573,7 @@ impl ProjectPanel {
                 })?
                 .await;
             let completion_message = match download {
-                Ok(()) => format!("Downloaded {file_name}"),
+                Ok(skipped_entries) => archive_completion_message(&file_name, &skipped_entries),
                 Err(error) => format!("Failed to download {file_name}: {error:#}"),
             };
             workspace.update(cx, |workspace, cx| {

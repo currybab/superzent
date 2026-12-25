@@ -75,7 +75,10 @@ pub use environment::ProjectEnvironment;
 
 use futures::{
     FutureExt as _, Stream, StreamExt, TryStreamExt as _,
-    channel::mpsc::{self, UnboundedReceiver},
+    channel::{
+        mpsc::{self, UnboundedReceiver},
+        oneshot,
+    },
     future::try_join_all,
     select_biased, stream,
 };
@@ -251,15 +254,23 @@ pub struct Project {
 
 const MAX_FILE_NAME_LENGTH: usize = 255;
 
+/// The files and directories that a downloaded archive lacks because the remote host
+/// could not read them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SkippedArchiveEntries {
+    pub count: u64,
+    pub first_error: Option<String>,
+}
+
 /// The content of a download: chunks are yielded as they arrive, until all of the
-/// bytes that the response announces have been received.
+/// bytes that `content_size` resolves to have been received.
 fn download_content(
-    response: impl Future<Output = Result<proto::DownloadFileResponse>> + Send + 'static,
+    content_size: impl Future<Output = Result<u64>> + Send + 'static,
     chunks: UnboundedReceiver<Vec<u8>>,
 ) -> impl Stream<Item = io::Result<Vec<u8>>> + Send {
     stream::try_unfold(
-        (response.boxed().fuse(), chunks, None::<u64>, 0u64),
-        |(mut response, mut chunks, mut expected_size, received_size)| async move {
+        (content_size.boxed().fuse(), chunks, None::<u64>, 0u64),
+        |(mut content_size, mut chunks, mut expected_size, received_size)| async move {
             loop {
                 match expected_size {
                     Some(expected_size) if received_size == expected_size => return Ok(None),
@@ -271,8 +282,8 @@ fn download_content(
                     _ => {}
                 }
                 select_biased! {
-                    response = response => {
-                        expected_size = Some(response.map_err(io::Error::other)?.content_size);
+                    content_size = content_size => {
+                        expected_size = Some(content_size.map_err(io::Error::other)?);
                     }
                     chunk = chunks.next() => {
                         let chunk = chunk
@@ -280,7 +291,7 @@ fn download_content(
                         let received_size = received_size + chunk.len() as u64;
                         return Ok(Some((
                             chunk,
-                            (response, chunks, expected_size, received_size),
+                            (content_size, chunks, expected_size, received_size),
                         )));
                     }
                 }
@@ -2995,7 +3006,7 @@ impl Project {
         destination_path: PathBuf,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        self.download_from_remote(
+        let download = self.download_from_remote(
             destination_path,
             |project_id, file_id| proto::DownloadFileByPath {
                 project_id,
@@ -3004,19 +3015,24 @@ impl Project {
                 file_id,
             },
             cx,
-        )
+        );
+        cx.background_spawn(async move {
+            download.await?;
+            Ok(())
+        })
     }
 
     /// Downloads the given entries of a remote worktree as a single zip archive.
-    /// Ignored files are left out of the archive.
+    /// Ignored files are left out of the archive. So are entries that the remote host
+    /// cannot read, which are returned.
     pub fn download_archive(
         &mut self,
         worktree_id: WorktreeId,
         paths: Vec<Arc<RelPath>>,
         destination_path: PathBuf,
         cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
-        self.download_from_remote(
+    ) -> Task<Result<SkippedArchiveEntries>> {
+        let download = self.download_from_remote(
             destination_path,
             |project_id, file_id| proto::DownloadArchive {
                 project_id,
@@ -3025,7 +3041,14 @@ impl Project {
                 file_id,
             },
             cx,
-        )
+        );
+        cx.background_spawn(async move {
+            let response = download.await?;
+            Ok(SkippedArchiveEntries {
+                count: response.skipped_entry_count,
+                first_error: response.first_skipped_entry_error,
+            })
+        })
     }
 
     fn download_from_remote<T>(
@@ -3033,7 +3056,7 @@ impl Project {
         destination_path: PathBuf,
         build_request: impl FnOnce(u64, u64) -> T,
         cx: &mut Context<Self>,
-    ) -> Task<Result<()>>
+    ) -> Task<Result<proto::DownloadFileResponse>>
     where
         T: proto::RequestMessage<Response = proto::DownloadFileResponse>,
     {
@@ -3089,7 +3112,16 @@ impl Project {
             fs.create_file(&partial_path, CreateOptions::default())
                 .await?;
             let download = async {
-                let content = download_content(response, chunks_rx)
+                let (response_tx, response_rx) = oneshot::channel();
+                let content_size = async move {
+                    let response = response.await?;
+                    let content_size = response.content_size;
+                    response_tx
+                        .send(response)
+                        .map_err(|_| anyhow!("download was interrupted"))?;
+                    Ok(content_size)
+                };
+                let content = download_content(content_size, chunks_rx)
                     .boxed()
                     .into_async_read();
                 fs.create_file_with(&partial_path, pin!(content)).await?;
@@ -3102,7 +3134,8 @@ impl Project {
                     },
                 )
                 .await
-                .with_context(|| format!("moving the download to {destination_path:?}"))
+                .with_context(|| format!("moving the download to {destination_path:?}"))?;
+                response_rx.await.context("download was interrupted")
             };
             let result = download.await;
             if result.is_err() {
