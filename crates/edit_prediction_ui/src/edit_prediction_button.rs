@@ -44,7 +44,8 @@ use crate::{
     CaptureExample, RatePredictions,
     provider_policy::{
         current_edit_prediction_provider, edit_prediction_provider_supported,
-        normalize_edit_prediction_provider, zed_hosted_provider_supported,
+        normalize_edit_prediction_provider, retired_edit_prediction_provider,
+        zed_hosted_provider_supported,
     },
     rate_prediction_modal::PredictEditsRatePredictionsFeatureFlag,
 };
@@ -181,7 +182,7 @@ impl Render for EditPredictionButton {
             }
             EditPredictionProvider::Codestral => {
                 let enabled = self.editor_enabled.unwrap_or(true);
-                let has_api_key = codestral::codestral_api_key(cx).is_some();
+                let has_api_key = codestral::codestral_credentials(cx).is_some();
                 let this = cx.weak_entity();
                 let file = self.file.clone();
                 let language = self.language.clone();
@@ -189,6 +190,8 @@ impl Render for EditPredictionButton {
 
                 let tooltip_meta = if has_api_key {
                     "Powered by Codestral"
+                } else if codestral::codestral_api_url(cx).is_none() {
+                    "Hosted Codestral has shut down. Set a custom endpoint or choose another provider."
                 } else {
                     "Missing API key for Codestral"
                 };
@@ -322,10 +325,7 @@ impl Render for EditPredictionButton {
                         .with_handle(self.popover_menu_handle.clone()),
                 )
             }
-            provider @ (EditPredictionProvider::Experimental(_)
-            | EditPredictionProvider::Zed
-            | EditPredictionProvider::Sweep
-            | EditPredictionProvider::Mercury) => {
+            provider @ (EditPredictionProvider::Experimental(_) | EditPredictionProvider::Zed) => {
                 let enabled = self.editor_enabled.unwrap_or(true);
                 let file = self.file.clone();
                 let language = self.language.clone();
@@ -343,48 +343,9 @@ impl Render for EditPredictionButton {
                         edit_prediction_types::EditPredictionIconSet::new(IconName::ZedPredict)
                     });
 
-                let ep_icon;
-                let tooltip_meta;
-                let mut missing_token = false;
+                let ep_icon = if enabled { icons.base } else { icons.disabled };
 
-                match provider {
-                    EditPredictionProvider::Sweep => {
-                        missing_token = edit_prediction::EditPredictionStore::try_global(cx)
-                            .is_some_and(|ep_store| !ep_store.read(cx).has_sweep_api_token(cx));
-                        ep_icon = if enabled { icons.base } else { icons.disabled };
-                        tooltip_meta = if missing_token {
-                            "Missing API key for Sweep"
-                        } else {
-                            "Powered by Sweep"
-                        };
-                    }
-                    EditPredictionProvider::Mercury => {
-                        ep_icon = if enabled { icons.base } else { icons.disabled };
-                        let mercury_has_error =
-                            edit_prediction::EditPredictionStore::try_global(cx).is_some_and(
-                                |ep_store| ep_store.read(cx).mercury_has_payment_required_error(),
-                            );
-                        missing_token = edit_prediction::EditPredictionStore::try_global(cx)
-                            .is_some_and(|ep_store| !ep_store.read(cx).has_mercury_api_token(cx));
-                        tooltip_meta = if missing_token {
-                            "Missing API key for Mercury"
-                        } else if mercury_has_error {
-                            "Mercury free tier limit reached"
-                        } else {
-                            "Powered by Mercury"
-                        };
-                    }
-                    _ => {
-                        ep_icon = if enabled { icons.base } else { icons.disabled };
-                        tooltip_meta = "Powered by Zeta"
-                    }
-                };
-
-                if matches!(
-                    provider,
-                    EditPredictionProvider::Zed | EditPredictionProvider::Experimental(_)
-                ) && edit_prediction::should_show_upsell_modal()
-                {
+                if edit_prediction::should_show_upsell_modal() {
                     let tooltip_meta = if self.user_store.read(cx).current_user().is_some() {
                         "Choose a Plan"
                     } else {
@@ -425,14 +386,7 @@ impl Render for EditPredictionButton {
                 let show_editor_predictions = self.editor_show_predictions;
                 let user = self.user_store.read(cx).current_user();
 
-                let mercury_has_error = matches!(provider, EditPredictionProvider::Mercury)
-                    && edit_prediction::EditPredictionStore::try_global(cx).is_some_and(
-                        |ep_store| ep_store.read(cx).mercury_has_payment_required_error(),
-                    );
-
-                let indicator_color = if missing_token || mercury_has_error {
-                    Some(Color::Error)
-                } else if enabled && (!show_editor_predictions || over_limit) {
+                let indicator_color = if enabled && (!show_editor_predictions || over_limit) {
                     Some(if over_limit {
                         Color::Error
                     } else {
@@ -454,7 +408,7 @@ impl Render for EditPredictionButton {
                         element.tooltip(move |_window, cx| {
                             let description = if enabled {
                                 if show_editor_predictions {
-                                    tooltip_meta
+                                    "Powered by Zeta"
                                 } else if user.is_none() {
                                     "Sign In To Use"
                                 } else {
@@ -524,7 +478,9 @@ impl Render for EditPredictionButton {
                 div().child(popover_menu.into_any_element())
             }
 
-            EditPredictionProvider::None => {
+            EditPredictionProvider::None
+            | EditPredictionProvider::RetiredSweep
+            | EditPredictionProvider::RetiredMercury => {
                 div().child(self.render_setup_button(self.editor_enabled.unwrap_or(true), cx))
             }
         }
@@ -533,6 +489,15 @@ impl Render for EditPredictionButton {
 
 impl EditPredictionButton {
     fn render_setup_button(&self, enabled: bool, cx: &mut Context<Self>) -> AnyElement {
+        let description = match retired_edit_prediction_provider(cx) {
+            Some(EditPredictionProvider::RetiredSweep) => {
+                "Sweep has shut down. Choose another provider."
+            }
+            Some(EditPredictionProvider::RetiredMercury) => {
+                "Mercury has shut down. Choose another provider."
+            }
+            _ => "No provider configured",
+        };
         IconButton::new("edit-prediction-setup-button", IconName::ZedPredict)
             .shape(IconButtonShape::Square)
             .when(!enabled, |this| {
@@ -543,13 +508,8 @@ impl EditPredictionButton {
                 this.indicator(Indicator::dot().color(Color::Muted))
                     .indicator_border_color(Some(cx.theme().colors().status_bar_background))
             })
-            .tooltip(|_window, cx| {
-                Tooltip::with_meta(
-                    "Edit Prediction",
-                    Some(&ToggleMenu),
-                    "No provider configured",
-                    cx,
-                )
+            .tooltip(move |_window, cx| {
+                Tooltip::with_meta("Edit Prediction", Some(&ToggleMenu), description, cx)
             })
             .on_click(cx.listener(|_, _, window, cx| {
                 telemetry::event!(
@@ -588,17 +548,11 @@ impl EditPredictionButton {
             .detach();
 
         edit_prediction::ollama::ensure_authenticated(cx);
-        let sweep_api_token_task = edit_prediction::sweep_ai::load_sweep_api_token(cx);
-        let mercury_api_token_task = edit_prediction::mercury::load_mercury_api_token(cx);
         let open_ai_compatible_api_token_task =
             edit_prediction::open_ai_compatible::load_open_ai_compatible_api_token(cx);
 
         cx.spawn(async move |this, cx| {
-            _ = futures::join!(
-                sweep_api_token_task,
-                mercury_api_token_task,
-                open_ai_compatible_api_token_task
-            );
+            open_ai_compatible_api_token_task.await.log_err();
             this.update(cx, |_, cx| {
                 cx.notify();
             })
@@ -1167,24 +1121,6 @@ impl EditPredictionButton {
                     )
                     .separator();
             } else {
-                let mercury_payment_required = matches!(provider, EditPredictionProvider::Mercury)
-                    && edit_prediction::EditPredictionStore::try_global(cx).is_some_and(
-                        |ep_store| ep_store.read(cx).mercury_has_payment_required_error(),
-                    );
-
-                if mercury_payment_required {
-                    menu = menu
-                        .header("Mercury")
-                        .item(ContextMenuEntry::new("Free tier limit reached").disabled(true))
-                        .item(
-                            ContextMenuEntry::new(
-                                "Upgrade to a paid plan to continue using the service",
-                            )
-                            .disabled(true),
-                        )
-                        .separator();
-                }
-
                 if let Some(usage) = self
                     .edit_prediction_provider
                     .as_ref()
@@ -1487,7 +1423,7 @@ pub fn get_available_providers(cx: &mut App) -> Vec<EditPredictionProvider> {
         providers.push(EditPredictionProvider::Copilot);
     };
 
-    if codestral::codestral_api_key(cx).is_some() {
+    if codestral::codestral_credentials(cx).is_some() {
         providers.push(EditPredictionProvider::Codestral);
     }
 
@@ -1501,20 +1437,6 @@ pub fn get_available_providers(cx: &mut App) -> Vec<EditPredictionProvider> {
         .is_some()
     {
         providers.push(EditPredictionProvider::OpenAiCompatibleApi);
-    }
-
-    if edit_prediction::sweep_ai::sweep_api_token(cx)
-        .read(cx)
-        .has_key()
-    {
-        providers.push(EditPredictionProvider::Sweep);
-    }
-
-    if edit_prediction::mercury::mercury_api_token(cx)
-        .read(cx)
-        .has_key()
-    {
-        providers.push(EditPredictionProvider::Mercury);
     }
 
     providers

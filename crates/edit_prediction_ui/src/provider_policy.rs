@@ -15,18 +15,27 @@ pub fn normalize_edit_prediction_provider(
     }
 }
 
+/// The configured provider, when the service behind it has shut down.
+pub fn retired_edit_prediction_provider(cx: &App) -> Option<EditPredictionProvider> {
+    let provider = all_language_settings(None, cx).edit_predictions.provider;
+    matches!(
+        provider,
+        EditPredictionProvider::RetiredSweep | EditPredictionProvider::RetiredMercury
+    )
+    .then_some(provider)
+}
+
 pub fn edit_prediction_provider_supported(provider: EditPredictionProvider) -> bool {
     match provider {
         EditPredictionProvider::Zed | EditPredictionProvider::Experimental(_) => {
             zed_hosted_provider_supported()
         }
+        EditPredictionProvider::RetiredSweep | EditPredictionProvider::RetiredMercury => false,
         EditPredictionProvider::None
         | EditPredictionProvider::Copilot
         | EditPredictionProvider::Codestral
         | EditPredictionProvider::Ollama
-        | EditPredictionProvider::OpenAiCompatibleApi
-        | EditPredictionProvider::Sweep
-        | EditPredictionProvider::Mercury => true,
+        | EditPredictionProvider::OpenAiCompatibleApi => true,
     }
 }
 
@@ -42,8 +51,6 @@ pub fn supported_edit_prediction_providers() -> Vec<EditPredictionProvider> {
         EditPredictionProvider::Codestral,
         EditPredictionProvider::Ollama,
         EditPredictionProvider::OpenAiCompatibleApi,
-        EditPredictionProvider::Sweep,
-        EditPredictionProvider::Mercury,
     ]);
 
     providers
@@ -76,8 +83,12 @@ mod tests {
             EditPredictionProvider::Codestral
         );
         assert_eq!(
-            normalize_edit_prediction_provider(EditPredictionProvider::Mercury),
-            EditPredictionProvider::Mercury
+            normalize_edit_prediction_provider(EditPredictionProvider::RetiredMercury),
+            EditPredictionProvider::None
+        );
+        assert_eq!(
+            normalize_edit_prediction_provider(EditPredictionProvider::RetiredSweep),
+            EditPredictionProvider::None
         );
     }
 }

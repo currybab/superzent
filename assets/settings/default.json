@@ -1635,16 +1635,9 @@
       "enable_next_edit_suggestions": true,
     },
     "codestral": {
-      "api_url": "https://codestral.mistral.ai",
+      "api_url": null,
       "model": "codestral-latest",
       "max_tokens": 150,
-    },
-    "sweep": {
-      // When enabled, Sweep will not store edit prediction inputs or outputs.
-      // When disabled, Sweep may collect data including buffer contents,
-      // diagnostics, file paths, repository names, and generated predictions
-      // to improve the service.
-      "privacy_mode": false,
     },
     "ollama": {
       "api_url": "http://localhost:11434",

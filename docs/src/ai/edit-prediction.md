@@ -1,6 +1,6 @@
 ---
-title: AI Code Completion in Zed - Zeta, Copilot, Sweep, Mercury Coder
-description: Set up AI code completions in Zed with Zeta (built-in), GitHub Copilot, Sweep, Codestral, or Mercury Coder. Multi-line predictions on every keystroke.
+title: AI Code Completion in Zed - Zeta, Copilot, Ollama
+description: Set up AI code completions in Zed with Zeta (built-in), GitHub Copilot, Ollama, or an OpenAI-compatible server. Multi-line predictions on every keystroke.
 ---
 
 # Edit Prediction
@@ -8,7 +8,7 @@ description: Set up AI code completions in Zed with Zeta (built-in), GitHub Copi
 Edit Prediction is how Zed's AI code completions work: an LLM predicts the code you want to write.
 Each keystroke sends a new request to the edit prediction provider, which returns individual or multi-line suggestions that can be quickly accepted by pressing `tab`.
 
-In upstream Zed, the default provider is [Zeta, a proprietary open source and open dataset model](https://huggingface.co/zed-industries/zeta). In `superzent`'s default build, edit prediction is available in regular editor buffers through non-Zed-hosted providers only: GitHub Copilot, Codestral, Ollama, OpenAI-compatible API, Sweep, and Mercury. Zed-hosted Zeta remains out of the default build and is only available when you explicitly build the broader upstream-like surface with `--features full`.
+In upstream Zed, the default provider is [Zeta, a proprietary open source and open dataset model](https://huggingface.co/zed-industries/zeta). In `superzent`'s default build, edit prediction is available in regular editor buffers through non-Zed-hosted providers only: GitHub Copilot, Ollama, OpenAI-compatible API, and self-hosted Codestral. Zed-hosted Zeta remains out of the default build and is only available when you explicitly build the broader upstream-like surface with `--features full`.
 
 In the default `superzent` shell, the edit prediction control lives in the center-pane footer. When no provider is configured yet, clicking the footer icon opens provider setup directly. After a provider is configured, the same footer entry exposes the provider-specific menu and switching flow.
 
@@ -342,65 +342,28 @@ Copilot can provide multiple completion alternatives, and these can be navigated
 - {#action editor::NextEditPrediction} ({#kb editor::NextEditPrediction}): To cycle to the next edit prediction
 - {#action editor::PreviousEditPrediction} ({#kb editor::PreviousEditPrediction}): To cycle to the previous edit prediction
 
-### Sweep {#sweep}
+### Sweep and Mercury Coder {#mercury-coder}
 
-To use [Sweep](https://sweep.dev/) as your provider:
-
-1. Open the Settings Editor (`Cmd+,` on macOS, `Ctrl+,` on Linux/Windows)
-2. Search for "Edit Predictions" and click **Configure Providers**
-3. Find the Sweep section and enter your API key from the
-   [Sweep dashboard](https://app.sweep.dev/)
-
-Alternatively, if no provider is configured yet, click the edit prediction icon in the center-pane footer to open provider setup directly.
-
-After adding your API key, Sweep will appear in the provider dropdown for the edit prediction footer entry, where you can select it. You can also set it directly in your settings file:
-
-```json [settings]
-{
-  "edit_predictions": {
-    "provider": "sweep"
-  }
-}
-```
-
-### Mercury Coder {#mercury-coder}
-
-To use [Mercury Coder](https://www.inceptionlabs.ai/) by Inception Labs as your provider:
-
-1. Open the Settings Editor (`Cmd+,` on macOS, `Ctrl+,` on Linux/Windows)
-2. Search for "Edit Predictions" and click **Configure Providers**
-3. Find the Mercury section and enter your API key from the
-   [Inception Labs dashboard](https://platform.inceptionlabs.ai/dashboard/api-keys)
-
-Alternatively, if no provider is configured yet, click the edit prediction icon in the center-pane footer to open provider setup directly.
-
-After adding your API key, Mercury Coder will appear in the provider dropdown for the edit prediction footer entry, where you can select it. You can also set it directly in your settings file:
-
-```json [settings]
-{
-  "edit_predictions": {
-    "provider": "mercury"
-  }
-}
-```
+The hosted Sweep and Mercury services have shut down. If you had one of them selected, edit predictions stay off until you choose another provider. Click the edit prediction icon in the center-pane footer to open provider setup.
 
 ### Codestral {#codestral}
 
-To use Mistral's Codestral as your provider:
+Mistral has shut down its hosted Codestral model. The Codestral provider now only works with your own server that implements the Codestral fill-in-the-middle API (`/v1/fim/completions`).
 
 1. Open the Settings Editor (`Cmd+,` on macOS, `Ctrl+,` on Linux/Windows)
 2. Search for "Edit Predictions" and click **Configure Providers**
-3. Find the Codestral section and enter your API key from the
-   [Codestral dashboard](https://console.mistral.ai/codestral)
+3. Find the Codestral section, enter your server's base URL, then enter its API key
 
-Alternatively, if no provider is configured yet, click the edit prediction icon in the center-pane footer to open provider setup directly.
-
-After adding your API key, Codestral will appear in the provider dropdown for the edit prediction footer entry, where you can select it. You can also set it directly in your settings file:
+You can also set the server in your settings file:
 
 ```json [settings]
 {
   "edit_predictions": {
-    "provider": "codestral"
+    "provider": "codestral",
+    "codestral": {
+      "api_url": "http://localhost:8000",
+      "model": "codestral-latest"
+    }
   }
 }
 ```

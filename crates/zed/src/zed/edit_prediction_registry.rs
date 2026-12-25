@@ -108,12 +108,16 @@ fn edit_prediction_provider_config_for_settings(cx: &App) -> Option<EditPredicti
     let settings = &all_language_settings(None, cx).edit_predictions;
     let provider = normalize_edit_prediction_provider(settings.provider);
     match provider {
-        EditPredictionProvider::None => None,
+        EditPredictionProvider::None
+        | EditPredictionProvider::RetiredSweep
+        | EditPredictionProvider::RetiredMercury => None,
         EditPredictionProvider::Copilot => Some(EditPredictionProviderConfig::Copilot),
         EditPredictionProvider::Zed => {
             Some(EditPredictionProviderConfig::Zed(EditPredictionModel::Zeta))
         }
-        EditPredictionProvider::Codestral => Some(EditPredictionProviderConfig::Codestral),
+        EditPredictionProvider::Codestral => {
+            codestral::codestral_api_url(cx).map(|_| EditPredictionProviderConfig::Codestral)
+        }
         EditPredictionProvider::Ollama | EditPredictionProvider::OpenAiCompatibleApi => {
             let custom_settings = if provider == EditPredictionProvider::Ollama {
                 settings.ollama.as_ref()?
@@ -142,12 +146,6 @@ fn edit_prediction_provider_config_for_settings(cx: &App) -> Option<EditPredicti
                 ))
             }
         }
-        EditPredictionProvider::Sweep => Some(EditPredictionProviderConfig::Zed(
-            EditPredictionModel::Sweep,
-        )),
-        EditPredictionProvider::Mercury => Some(EditPredictionProviderConfig::Zed(
-            EditPredictionModel::Mercury,
-        )),
         EditPredictionProvider::Experimental(_) => None,
     }
 }
@@ -184,8 +182,6 @@ impl EditPredictionProviderConfig {
             EditPredictionProviderConfig::Zed(model) => match model {
                 EditPredictionModel::Zeta => "Zeta",
                 EditPredictionModel::Fim { .. } => "FIM",
-                EditPredictionModel::Sweep => "Sweep",
-                EditPredictionModel::Mercury => "Mercury",
             },
         }
     }
@@ -311,6 +307,41 @@ mod tests {
     use workspace::AppState;
 
     #[gpui::test]
+    fn test_saved_retired_providers_leave_predictions_off(cx: &mut gpui::App) {
+        let store = SettingsStore::test(cx);
+        cx.set_global(store);
+        for (settings, expected) in [
+            (
+                r#"{"edit_predictions":{"provider":"sweep","sweep":{"privacy_mode":true}}}"#,
+                EditPredictionProvider::RetiredSweep,
+            ),
+            (
+                r#"{"edit_predictions":{"provider":"mercury"}}"#,
+                EditPredictionProvider::RetiredMercury,
+            ),
+            (
+                r#"{"edit_predictions":{"provider":"codestral"}}"#,
+                EditPredictionProvider::Codestral,
+            ),
+            (
+                r#"{"edit_predictions":{"provider":"codestral","codestral":{"api_url":"https://codestral.mistral.ai"}}}"#,
+                EditPredictionProvider::Codestral,
+            ),
+        ] {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store
+                    .set_user_settings(settings, cx)
+                    .expect("settings naming a retired provider should load");
+            });
+            assert_eq!(
+                all_language_settings(None, cx).edit_predictions.provider,
+                expected
+            );
+            assert!(edit_prediction_provider_config_for_settings(cx).is_none());
+        }
+    }
+
+    #[gpui::test]
     async fn test_subscribe_uses_stale_provider_config_after_settings_change(
         cx: &mut TestAppContext,
     ) {
@@ -364,6 +395,10 @@ mod tests {
                     settings.project.all_languages.edit_predictions =
                         Some(settings::EditPredictionSettingsContent {
                             provider: Some(EditPredictionProvider::Codestral),
+                            codestral: Some(settings::CodestralSettingsContent {
+                                api_url: Some("https://fim.example".into()),
+                                ..Default::default()
+                            }),
                             ..Default::default()
                         });
                 });

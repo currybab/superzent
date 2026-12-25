@@ -25,3 +25,4 @@ text.workspace = true
 zeta_prompt.workspace = true
 
 [dev-dependencies]
+http_client = { workspace = true, features = ["test-support"] }

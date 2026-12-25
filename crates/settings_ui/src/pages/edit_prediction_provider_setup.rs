@@ -1,16 +1,15 @@
-use codestral::{CODESTRAL_API_URL, codestral_api_key_state, codestral_api_url};
+use codestral::{codestral_api_key_state, codestral_api_url};
 use edit_prediction::{
     ApiKeyState,
-    mercury::{MERCURY_CREDENTIALS_URL, mercury_api_token},
     open_ai_compatible::{open_ai_compatible_api_token, open_ai_compatible_api_url},
-    sweep_ai::{SWEEP_CREDENTIALS_URL, sweep_api_token},
 };
 use edit_prediction_ui::{
-    current_edit_prediction_provider, set_completion_provider, supported_edit_prediction_providers,
+    current_edit_prediction_provider, retired_edit_prediction_provider, set_completion_provider,
+    supported_edit_prediction_providers,
 };
 use gpui::{Entity, ScrollHandle, prelude::*};
 
-use ui::{ButtonLink, ConfiguredApiCard, ContextMenu, DropdownMenu, DropdownStyle, prelude::*};
+use ui::{ConfiguredApiCard, ContextMenu, DropdownMenu, DropdownStyle, prelude::*};
 use workspace::AppState;
 
 const OLLAMA_API_URL_PLACEHOLDER: &str = "http://localhost:11434";
@@ -32,52 +31,11 @@ pub(crate) fn render_edit_prediction_setup_page(
         render_github_copilot_provider(window, cx).map(IntoElement::into_any_element),
         Some(
             render_api_key_provider(
-                IconName::Inception,
-                "Mercury",
-                ApiKeyDocs::Link {
-                    dashboard_url: "https://platform.inceptionlabs.ai/dashboard/api-keys".into(),
-                },
-                mercury_api_token(cx),
-                |_cx| MERCURY_CREDENTIALS_URL,
-                None,
-                window,
-                cx,
-            )
-            .into_any_element(),
-        ),
-        Some(
-            render_api_key_provider(
-                IconName::SweepAi,
-                "Sweep",
-                ApiKeyDocs::Link {
-                    dashboard_url: "https://app.sweep.dev/".into(),
-                },
-                sweep_api_token(cx),
-                |_cx| SWEEP_CREDENTIALS_URL,
-                Some(
-                    settings_window
-                        .render_sub_page_items_section(
-                            sweep_settings().iter().enumerate(),
-                            true,
-                            window,
-                            cx,
-                        )
-                        .into_any_element(),
-                ),
-                window,
-                cx,
-            )
-            .into_any_element(),
-        ),
-        Some(
-            render_api_key_provider(
                 IconName::AiMistral,
-                "Codestral",
-                ApiKeyDocs::Link {
-                    dashboard_url: "https://console.mistral.ai/codestral".into(),
-                },
+                "Codestral (custom endpoint)",
+                "Set the API key for your Codestral-compatible server.",
                 codestral_api_key_state(cx),
-                |cx| codestral_api_url(cx),
+                codestral_api_url(cx),
                 Some(
                     settings_window
                         .render_sub_page_items_section(
@@ -98,12 +56,9 @@ pub(crate) fn render_edit_prediction_setup_page(
             render_api_key_provider(
                 IconName::AiOpenAiCompat,
                 "OpenAI Compatible API",
-                ApiKeyDocs::Custom {
-                    message: "Set an API key here. It will be sent as Authorization: Bearer {key}."
-                        .into(),
-                },
+                "Set an API key here. It will be sent as Authorization: Bearer {key}.",
                 open_ai_compatible_api_token(cx),
-                |cx| open_ai_compatible_api_url(cx),
+                Some(open_ai_compatible_api_url(cx)),
                 Some(
                     settings_window
                         .render_sub_page_items_section(
@@ -139,7 +94,10 @@ pub(crate) fn render_edit_prediction_setup_page(
 
 fn render_provider_dropdown(window: &mut Window, cx: &mut App) -> AnyElement {
     let current_provider = current_edit_prediction_provider(cx);
-    let current_provider_name = current_provider.display_name().unwrap_or("No provider set");
+    let current_provider_name = retired_edit_prediction_provider(cx)
+        .unwrap_or(current_provider)
+        .display_name()
+        .unwrap_or("No provider set");
 
     let menu = ContextMenu::build(window, cx, move |mut menu, _, cx| {
         let available_providers = supported_edit_prediction_providers();
@@ -191,25 +149,31 @@ fn render_provider_dropdown(window: &mut Window, cx: &mut App) -> AnyElement {
         .into_any_element()
 }
 
-enum ApiKeyDocs {
-    Link { dashboard_url: SharedString },
-    Custom { message: SharedString },
-}
-
 fn render_api_key_provider(
     icon: IconName,
     title: &'static str,
-    docs: ApiKeyDocs,
+    api_key_description: &'static str,
     api_key_state: Entity<ApiKeyState>,
-    current_url: fn(&mut App) -> SharedString,
+    api_url: Option<SharedString>,
     additional_fields: Option<AnyElement>,
     window: &mut Window,
     cx: &mut Context<SettingsWindow>,
 ) -> impl IntoElement {
+    let base_container = v_flex().id(title).min_w_0().pt_8().gap_1p5();
+    let header = SettingsSectionHeader::new(title)
+        .icon(icon)
+        .no_padding(true);
+    let Some(api_url) = api_url else {
+        return base_container
+            .child(header)
+            .children(additional_fields.map(|fields| div().px_neg_8().child(fields)))
+            .into_any_element();
+    };
+
     let weak_page = cx.weak_entity();
-    _ = window.use_keyed_state(current_url(cx), cx, |_, cx| {
+    _ = window.use_keyed_state(api_url.clone(), cx, |_, cx| {
         let task = api_key_state.update(cx, |key_state, cx| {
-            key_state.load_if_needed(current_url(cx), |state| state, cx)
+            key_state.load_if_needed(api_url.clone(), |state| state, cx)
         });
         cx.spawn(async move |_, cx| {
             task.await.ok();
@@ -232,43 +196,11 @@ fn render_api_key_provider(
     let write_key = move |api_key: Option<String>, cx: &mut App| {
         api_key_state
             .update(cx, |key_state, cx| {
-                let url = current_url(cx);
-                key_state.store(url, api_key, |key_state| key_state, cx)
+                key_state.store(api_url.clone(), api_key, |key_state| key_state, cx)
             })
             .detach_and_log_err(cx);
     };
 
-    let base_container = v_flex().id(title).min_w_0().pt_8().gap_1p5();
-    let header = SettingsSectionHeader::new(title)
-        .icon(icon)
-        .no_padding(true);
-    let button_link_label = format!("{} dashboard", title);
-    let description = match docs {
-        ApiKeyDocs::Custom { message } => h_flex().min_w_0().gap_0p5().child(
-            Label::new(message)
-                .size(LabelSize::Small)
-                .color(Color::Muted),
-        ),
-        ApiKeyDocs::Link { dashboard_url } => h_flex()
-            .min_w_0()
-            .gap_0p5()
-            .child(
-                Label::new("Visit the")
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-            )
-            .child(
-                ButtonLink::new(button_link_label, dashboard_url)
-                    .no_icon(true)
-                    .label_size(LabelSize::Small)
-                    .label_color(Color::Muted),
-            )
-            .child(
-                Label::new("to generate an API key.")
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-            ),
-    };
     let configured_card_label = if is_from_env_var {
         "API Key Set in Environment Variable"
     } else {
@@ -304,7 +236,11 @@ fn render_api_key_provider(
                         .w_full()
                         .max_w_1_2()
                         .child(Label::new("API Key"))
-                        .child(description)
+                        .child(
+                            Label::new(api_key_description)
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        )
                         .when_some(env_var_name, |this, env_var_name| {
                             this.child({
                                 let label = format!(
@@ -326,49 +262,18 @@ fn render_api_key_provider(
         )
     };
 
-    container.when_some(additional_fields, |this, additional_fields| {
-        this.child(
-            div()
-                .map(|this| if has_key { this.mt_1() } else { this.mt_4() })
-                .px_neg_8()
-                .border_t_1()
-                .border_color(cx.theme().colors().border_variant)
-                .child(additional_fields),
-        )
-    })
-}
-
-fn sweep_settings() -> Box<[SettingsPageItem]> {
-    Box::new([SettingsPageItem::SettingItem(SettingItem {
-        title: "Privacy Mode",
-        description: "When enabled, Sweep will not store edit prediction inputs or outputs. When disabled, Sweep may collect data including buffer contents, diagnostics, file paths, and generated predictions to improve the service.",
-        field: Box::new(SettingField {
-            pick: |settings| {
-                settings
-                    .project
-                    .all_languages
-                    .edit_predictions
-                    .as_ref()?
-                    .sweep
-                    .as_ref()?
-                    .privacy_mode
-                    .as_ref()
-            },
-            write: |settings, value| {
-                settings
-                    .project
-                    .all_languages
-                    .edit_predictions
-                    .get_or_insert_default()
-                    .sweep
-                    .get_or_insert_default()
-                    .privacy_mode = value;
-            },
-            json_path: Some("edit_predictions.sweep.privacy_mode"),
-        }),
-        metadata: None,
-        files: USER,
-    })])
+    container
+        .when_some(additional_fields, |this, additional_fields| {
+            this.child(
+                div()
+                    .map(|this| if has_key { this.mt_1() } else { this.mt_4() })
+                    .px_neg_8()
+                    .border_t_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .child(additional_fields),
+            )
+        })
+        .into_any_element()
 }
 
 fn render_ollama_provider(
@@ -660,7 +565,7 @@ fn codestral_settings() -> Box<[SettingsPageItem]> {
     Box::new([
         SettingsPageItem::SettingItem(SettingItem {
             title: "API URL",
-            description: "The API URL to use for Codestral.",
+            description: "The base URL of a server implementing the Codestral fill-in-the-middle API. Mistral has shut down hosted Codestral.",
             field: Box::new(SettingField {
                 pick: |settings| {
                     settings
@@ -686,7 +591,7 @@ fn codestral_settings() -> Box<[SettingsPageItem]> {
                 json_path: Some("edit_predictions.codestral.api_url"),
             }),
             metadata: Some(Box::new(SettingsFieldMetadata {
-                placeholder: Some(CODESTRAL_API_URL),
+                placeholder: Some("http://localhost:8000"),
                 ..Default::default()
             })),
             files: USER,
