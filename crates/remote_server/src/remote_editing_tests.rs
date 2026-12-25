@@ -2915,6 +2915,116 @@ async fn test_remote_download_archive_reports_failures(
 }
 
 #[gpui::test]
+async fn test_remote_download_archive_skips_unreadable_entries(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code"),
+        json!({
+            "project1": {
+                ".git": {},
+                ".gitignore": "ignored\n",
+                "ignored": {
+                    "secret.txt": "",
+                },
+                "locked_dir": {
+                    "inner.txt": "inner",
+                },
+                "src": {
+                    "deleted.rs": "deleted",
+                    "locked.rs": "locked",
+                    "main.rs": "main",
+                },
+            },
+        }),
+    )
+    .await;
+    // Locked before the worktree is scanned, as the content of a directory is only
+    // read then.
+    fs.set_unreadable(path!("/code/project1/locked_dir"));
+    fs.set_unreadable(path!("/code/project1/ignored"));
+    fs.set_unreadable(path!("/code/project1/src/locked.rs"));
+    // A directory that the scan does not enter, although it can be read.
+    fs.insert_symlink(
+        path!("/code/project1/src/cycle"),
+        PathBuf::from(path!("/code/project1/src")),
+    )
+    .await;
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project1"), true, cx)
+        })
+        .await
+        .unwrap();
+    cx.executor().run_until_parked();
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+    let client_fs = project.read_with(cx, |project, _| project.fs().clone());
+    client_fs
+        .create_dir(Path::new(path!("/downloads")))
+        .await
+        .unwrap();
+    // Deleted without the worktree noticing.
+    fs.pause_events();
+    fs.remove_file(
+        Path::new(path!("/code/project1/src/deleted.rs")),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+
+    let archive = PathBuf::from(path!("/downloads/project1.zip"));
+    let skipped_entries = project
+        .update(cx, |project, cx| {
+            project.download_archive(
+                worktree_id,
+                vec![RelPath::empty().into()],
+                archive.clone(),
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        read_zip_archive(&client_fs, &archive).await,
+        [
+            ("project1/.gitignore".to_string(), "ignored\n".to_string()),
+            ("project1/src/main.rs".to_string(), "main".to_string()),
+        ]
+    );
+    // `locked_dir`, `deleted.rs` and `locked.rs`.
+    assert_eq!(skipped_entries.count, 3);
+    let first_error = skipped_entries.first_error.unwrap();
+    assert!(
+        first_error.contains("locked_dir") && first_error.contains("permission denied"),
+        "unexpected error: {first_error}"
+    );
+
+    let unreadable_archive = PathBuf::from(path!("/downloads/locked.zip"));
+    for path in ["src/locked.rs", "locked_dir"] {
+        let error = project
+            .update(cx, |project, cx| {
+                project.download_archive(
+                    worktree_id,
+                    vec![rel_path(path).into()],
+                    unreadable_archive.clone(),
+                    cx,
+                )
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("nothing in the selection could be read"),
+            "unexpected error: {error:#}"
+        );
+        assert!(!client_fs.is_file(&unreadable_archive).await);
+    }
+}
+
+#[gpui::test]
 async fn test_remote_download_archive_of_unusual_files(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,

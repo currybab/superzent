@@ -167,6 +167,30 @@ async fn test_opening_file(cx: &mut gpui::TestAppContext) {
     ensure_single_file_is_opened(&workspace, "test/second.rs", cx);
 }
 
+#[test]
+fn test_archive_completion_message() {
+    let message = |count, first_error: Option<&str>| {
+        archive_completion_message(
+            "code.zip",
+            &project::SkippedArchiveEntries {
+                count,
+                first_error: first_error.map(str::to_string),
+            },
+        )
+    };
+
+    assert_eq!(message(0, None), "Downloaded code.zip");
+    assert_eq!(
+        message(1, Some("permission denied")),
+        "Downloaded code.zip. Skipped 1 item that could not be read: permission denied"
+    );
+    assert_eq!(
+        message(2, Some("permission denied")),
+        "Downloaded code.zip. Skipped 2 items that could not be read, \
+         the first with: permission denied"
+    );
+}
+
 #[gpui::test]
 async fn test_download_as_zip_selection(cx: &mut gpui::TestAppContext) {
     init_test_with_editor(cx);

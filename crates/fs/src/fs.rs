@@ -1327,6 +1327,7 @@ struct FakeFsState {
     buffered_events: Vec<PathEvent>,
     metadata_call_count: usize,
     read_dir_call_count: usize,
+    unreadable_paths: std::collections::HashSet<PathBuf>,
     path_write_counts: std::collections::HashMap<PathBuf, usize>,
     moves: std::collections::HashMap<u64, PathBuf>,
     job_event_subscribers: Arc<Mutex<Vec<JobEventSender>>>,
@@ -1418,6 +1419,14 @@ impl PartialEq for FakeFsEntry {
 
 #[cfg(feature = "test-support")]
 impl FakeFsState {
+    fn check_readable(&self, path: &Path) -> Result<()> {
+        anyhow::ensure!(
+            !self.unreadable_paths.contains(path),
+            "failed to open {path:?}: permission denied"
+        );
+        Ok(())
+    }
+
     fn get_and_increment_mtime(&mut self) -> MTime {
         let mtime = self.next_mtime;
         self.next_mtime += FakeFs::SYSTEMTIME_INTERVAL;
@@ -1612,6 +1621,7 @@ impl FakeFs {
                 events_paused: false,
                 read_dir_call_count: 0,
                 metadata_call_count: 0,
+                unreadable_paths: Default::default(),
                 path_write_counts: Default::default(),
                 moves: Default::default(),
                 job_event_subscribers: Arc::new(Mutex::new(Vec::new())),
@@ -1764,11 +1774,21 @@ impl FakeFs {
         entry.file_content(&path).cloned()
     }
 
+    /// Makes reading the content of a file, or listing a directory, fail as it does
+    /// without the permission to. The metadata stays available.
+    pub fn set_unreadable(&self, path: impl AsRef<Path>) {
+        self.state
+            .lock()
+            .unreadable_paths
+            .insert(normalize_path(path.as_ref()));
+    }
+
     async fn load_internal(&self, path: impl AsRef<Path>) -> Result<Vec<u8>> {
         let path = path.as_ref();
         let path = normalize_path(path);
         self.simulate_random_delay().await;
         let mut state = self.state.lock();
+        state.check_readable(&path)?;
         let entry = state.entry(&path)?;
         entry.file_content(&path).cloned()
     }
@@ -2854,6 +2874,7 @@ impl Fs for FakeFs {
         let path = normalize_path(path);
         let mut state = self.state.lock();
         state.read_dir_call_count += 1;
+        state.check_readable(&path)?;
         let entry = state.entry(&path)?;
         let children = entry.dir_entries(&path)?;
         let paths = children

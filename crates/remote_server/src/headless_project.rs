@@ -54,7 +54,7 @@ use std::{
 };
 use sysinfo::{ProcessRefreshKind, RefreshKind, System, UpdateKind};
 use util::{ResultExt, paths::PathStyle, rel_path::RelPath};
-use worktree::Worktree;
+use worktree::{EntryKind, Worktree};
 
 pub struct HeadlessProject {
     pub fs: Arc<dyn Fs>,
@@ -804,6 +804,8 @@ impl HeadlessProject {
         Ok(proto::DownloadFileResponse {
             file_id,
             content_size: content.len() as u64,
+            skipped_entry_count: 0,
+            first_skipped_entry_error: None,
         })
     }
 
@@ -843,24 +845,56 @@ impl HeadlessProject {
         }
         let snapshot = worktree.read_with(&cx, |worktree, _| worktree.snapshot());
 
-        let content_size = cx
-            .background_spawn(async move {
-                let files = collect_archive_files(&snapshot, &paths)?;
-                let mut archive =
-                    ZipFileWriter::new(DownloadChunkWriter::new(session, project_id, file_id));
-                for file in &files {
-                    write_archive_file(&mut archive, fs.as_ref(), file).await?;
+        cx.background_spawn(async move {
+            let ArchiveContents {
+                files,
+                unscanned_directories,
+            } = collect_archive_contents(&snapshot, &paths)?;
+            let mut skipped_entries = SkippedEntries::default();
+            for directory in &unscanned_directories {
+                // A directory also stays unscanned when it is a symlink to one of its own
+                // ancestors, which is no reason to report it.
+                if let Err(error) = fs.read_dir(directory).await {
+                    skipped_entries.add(error);
                 }
-                let mut chunk_writer = archive.close().await.context("finishing the archive")?;
-                chunk_writer.send_buffered_chunk()?;
-                anyhow::Ok(chunk_writer.content_size)
-            })
-            .await?;
+            }
 
-        Ok(proto::DownloadFileResponse {
-            file_id,
-            content_size,
+            let mut archive =
+                ZipFileWriter::new(DownloadChunkWriter::new(session, project_id, file_id));
+            let mut is_empty = true;
+            for file in files {
+                // Only a failure to read the file is skipped. After a failure to write,
+                // the archive that was sent so far is of no use.
+                match read_archive_file(fs.as_ref(), &file).await {
+                    Ok((entry, content)) => {
+                        archive
+                            .write_entry_whole(entry, &content)
+                            .await
+                            .with_context(|| format!("adding {:?} to the archive", file.name))?;
+                        is_empty = false;
+                    }
+                    Err(error) => skipped_entries.add(error),
+                }
+            }
+            if is_empty {
+                match skipped_entries.first_error {
+                    Some(error) => anyhow::bail!("nothing in the selection could be read: {error}"),
+                    None => {
+                        anyhow::bail!("no files to archive: the selection is empty or ignored")
+                    }
+                }
+            }
+            let mut chunk_writer = archive.close().await.context("finishing the archive")?;
+            chunk_writer.send_buffered_chunk()?;
+
+            Ok(proto::DownloadFileResponse {
+                file_id,
+                content_size: chunk_writer.content_size,
+                skipped_entry_count: skipped_entries.count,
+                first_skipped_entry_error: skipped_entries.first_error,
+            })
         })
+        .await
     }
 
     pub async fn handle_open_new_buffer(
@@ -1401,12 +1435,34 @@ struct ArchiveFile {
     abs_path: PathBuf,
 }
 
-fn collect_archive_files(
+struct ArchiveContents {
+    files: Vec<ArchiveFile>,
+    /// Directories whose content the worktree does not know, although it should.
+    unscanned_directories: Vec<PathBuf>,
+}
+
+/// The entries that an archive lacks because they could not be read.
+#[derive(Default)]
+struct SkippedEntries {
+    count: u64,
+    first_error: Option<String>,
+}
+
+impl SkippedEntries {
+    fn add(&mut self, error: anyhow::Error) {
+        log::warn!("leaving an entry out of the archive: {error:#}");
+        self.count += 1;
+        self.first_error.get_or_insert_with(|| format!("{error:#}"));
+    }
+}
+
+fn collect_archive_contents(
     snapshot: &worktree::Snapshot,
     paths: &[Arc<RelPath>],
-) -> Result<Vec<ArchiveFile>> {
+) -> Result<ArchiveContents> {
     let mut root_names = HashSet::default();
     let mut files = Vec::new();
+    let mut unscanned_directories = Vec::new();
     for path in paths {
         let root_name = path.file_name().unwrap_or_else(|| snapshot.root_name_str());
         let root_name = if root_name.is_empty() {
@@ -1419,13 +1475,17 @@ fn collect_archive_files(
             "more than one selected entry is named {root_name:?}"
         );
 
-        let mut traversal = snapshot.traverse_from_path(true, false, false, path);
+        let mut traversal = snapshot.traverse_from_path(true, true, false, path);
         while let Some(entry) = traversal.entry() {
             let Ok(relative_path) = entry.path.strip_prefix(path) else {
                 break;
             };
+            let is_included = !entry.is_ignored && !entry.is_external;
+            if is_included && entry.kind == EntryKind::PendingDir {
+                unscanned_directories.push(snapshot.absolutize(&entry.path));
+            }
             // Reading a fifo would block until something writes to it.
-            if !entry.is_ignored && !entry.is_external && !entry.is_fifo {
+            if is_included && entry.is_file() && !entry.is_fifo {
                 let name = if relative_path.is_empty() {
                     root_name.to_string()
                 } else {
@@ -1439,18 +1499,13 @@ fn collect_archive_files(
             traversal.advance();
         }
     }
-    anyhow::ensure!(
-        !files.is_empty(),
-        "no files to archive: the selection is empty or ignored"
-    );
-    Ok(files)
+    Ok(ArchiveContents {
+        files,
+        unscanned_directories,
+    })
 }
 
-async fn write_archive_file(
-    archive: &mut ZipFileWriter<DownloadChunkWriter>,
-    fs: &dyn Fs,
-    file: &ArchiveFile,
-) -> Result<()> {
+async fn read_archive_file(fs: &dyn Fs, file: &ArchiveFile) -> Result<(ZipEntryBuilder, Vec<u8>)> {
     let metadata = fs
         .metadata(&file.abs_path)
         .await
@@ -1473,11 +1528,7 @@ async fn write_archive_file(
         Some(date_time) => entry.last_modification_date(date_time),
         None => entry,
     };
-    archive
-        .write_entry_whole(entry, &content)
-        .await
-        .with_context(|| format!("adding {:?} to the archive", file.name))?;
-    Ok(())
+    Ok((entry, content))
 }
 
 fn zip_date_time(mtime: MTime) -> Option<ZipDateTime> {

@@ -12,7 +12,8 @@ message DownloadFileByPath {
 }
 
 // Requests a zip archive of the given worktree entries, leaving out ignored
-// files. The archive arrives as `CreateFileForPeer` chunks for `file_id`.
+// files and those that cannot be read. The archive arrives as
+// `CreateFileForPeer` chunks for `file_id`.
 message DownloadArchive {
   uint64 project_id = 1;
   uint64 worktree_id = 2;
@@ -24,6 +25,11 @@ message DownloadFileResponse {
   uint64 file_id = 1;
   // Total number of bytes sent as chunks for `file_id`.
   uint64 content_size = 2;
+  // Number of requested files and directories that an archive lacks because they
+  // could not be read.
+  uint64 skipped_entry_count = 3;
+  // Why the first of those entries could not be read.
+  optional string first_skipped_entry_error = 4;
 }
 
 message CreateFileForPeer {
