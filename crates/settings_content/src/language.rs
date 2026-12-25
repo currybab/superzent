@@ -85,8 +85,14 @@ pub enum EditPredictionProvider {
     Codestral,
     Ollama,
     OpenAiCompatibleApi,
-    Sweep,
-    Mercury,
+    // Saved selections of services that shut down must keep parsing, so that they turn predictions
+    // off instead of falling back to the default provider and sending code to it.
+    #[schemars(skip)]
+    #[serde(rename = "sweep")]
+    RetiredSweep,
+    #[schemars(skip)]
+    #[serde(rename = "mercury")]
+    RetiredMercury,
     Experimental(&'static str),
 }
 
@@ -118,8 +124,8 @@ impl<'de> Deserialize<'de> for EditPredictionProvider {
             Content::Codestral => EditPredictionProvider::Codestral,
             Content::Ollama => EditPredictionProvider::Ollama,
             Content::OpenAiCompatibleApi => EditPredictionProvider::OpenAiCompatibleApi,
-            Content::Sweep => EditPredictionProvider::Sweep,
-            Content::Mercury => EditPredictionProvider::Mercury,
+            Content::Sweep => EditPredictionProvider::RetiredSweep,
+            Content::Mercury => EditPredictionProvider::RetiredMercury,
             Content::Experimental(name)
                 if name == EXPERIMENTAL_ZETA2_EDIT_PREDICTION_PROVIDER_NAME =>
             {
@@ -144,8 +150,8 @@ impl EditPredictionProvider {
             | EditPredictionProvider::Codestral
             | EditPredictionProvider::Ollama
             | EditPredictionProvider::OpenAiCompatibleApi
-            | EditPredictionProvider::Sweep
-            | EditPredictionProvider::Mercury
+            | EditPredictionProvider::RetiredSweep
+            | EditPredictionProvider::RetiredMercury
             | EditPredictionProvider::Experimental(_) => false,
         }
     }
@@ -155,9 +161,9 @@ impl EditPredictionProvider {
             EditPredictionProvider::Zed => Some("Zed AI"),
             EditPredictionProvider::None => Some("Off"),
             EditPredictionProvider::Copilot => Some("GitHub Copilot"),
-            EditPredictionProvider::Codestral => Some("Codestral"),
-            EditPredictionProvider::Sweep => Some("Sweep"),
-            EditPredictionProvider::Mercury => Some("Mercury"),
+            EditPredictionProvider::Codestral => Some("Codestral (custom endpoint)"),
+            EditPredictionProvider::RetiredSweep => Some("Sweep (retired)"),
+            EditPredictionProvider::RetiredMercury => Some("Mercury (retired)"),
             EditPredictionProvider::Experimental(_) => None,
             EditPredictionProvider::Ollama => Some("Ollama"),
             EditPredictionProvider::OpenAiCompatibleApi => Some("OpenAI-Compatible API"),
@@ -182,8 +188,6 @@ pub struct EditPredictionSettingsContent {
     pub copilot: Option<CopilotSettingsContent>,
     /// Settings specific to Codestral.
     pub codestral: Option<CodestralSettingsContent>,
-    /// Settings specific to Sweep.
-    pub sweep: Option<SweepSettingsContent>,
     /// Settings specific to Ollama.
     pub ollama: Option<OllamaEditPredictionSettingsContent>,
     /// Settings specific to using custom OpenAI-compatible servers for edit prediction.
@@ -210,8 +214,7 @@ pub struct CustomEditPredictionProviderSettingsContent {
     ///
     /// Default: ""
     pub model: Option<String>,
-    /// Maximum tokens to generate for FIM models.
-    /// This setting does not apply to sweep models.
+    /// Maximum tokens to generate.
     ///
     /// Default: 256
     pub max_output_tokens: Option<u32>,
@@ -278,22 +281,10 @@ pub struct CodestralSettingsContent {
     ///
     /// Default: 150
     pub max_tokens: Option<u32>,
-    /// Api URL to use for completions.
+    /// Base URL of a server implementing the Codestral fill-in-the-middle API.
     ///
-    /// Default: "https://codestral.mistral.ai"
+    /// Default: none
     pub api_url: Option<String>,
-}
-
-#[with_fallible_options]
-#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq)]
-pub struct SweepSettingsContent {
-    /// When enabled, Sweep will not store edit prediction inputs or outputs.
-    /// When disabled, Sweep may collect data including buffer contents,
-    /// diagnostics, file paths, repository names, and generated predictions
-    /// to improve the service.
-    ///
-    /// Default: false
-    pub privacy_mode: Option<bool>,
 }
 
 /// Ollama model name for edit predictions.
@@ -328,7 +319,6 @@ pub struct OllamaEditPredictionSettingsContent {
     /// Default: none
     pub model: Option<OllamaModelName>,
     /// Maximum tokens to generate for FIM models.
-    /// This setting does not apply to sweep models.
     ///
     /// Default: 256
     pub max_output_tokens: Option<u32>,

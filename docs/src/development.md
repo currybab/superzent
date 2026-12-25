@@ -50,7 +50,7 @@ That excludes:
 
 `--features full` is still available for debugging inherited upstream behavior.
 
-The default build now includes next-edit in regular editor buffers, but only through the non-Zed-hosted provider paths that already exist in the repo: GitHub Copilot, Codestral, Ollama, OpenAI-compatible API, Sweep, and Mercury.
+The default build now includes next-edit in regular editor buffers, but only through the non-Zed-hosted provider paths that already exist in the repo: GitHub Copilot, Ollama, OpenAI-compatible API, and self-hosted Codestral.
 
 ## Validation Paths
 

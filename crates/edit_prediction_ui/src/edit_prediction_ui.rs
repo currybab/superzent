@@ -21,8 +21,8 @@ pub use edit_prediction_button::{
 };
 pub use provider_policy::{
     current_edit_prediction_provider, edit_prediction_provider_supported,
-    normalize_edit_prediction_provider, supported_edit_prediction_providers,
-    zed_hosted_provider_supported,
+    normalize_edit_prediction_provider, retired_edit_prediction_provider,
+    supported_edit_prediction_providers, zed_hosted_provider_supported,
 };
 
 use crate::rate_prediction_modal::PredictEditsRatePredictionsFeatureFlag;
