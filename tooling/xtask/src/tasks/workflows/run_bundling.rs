@@ -66,7 +66,7 @@ pub fn upload_artifact(path: &str) -> Step<Use> {
         .uses(
             "actions",
             "upload-artifact",
-            "330a01c490aca151604b8cf639adc76d48f6c5d4", // v5.0.0
+            "043fb46d1a93c77aae656e7c1c64a875d1fc6a0a", // v7.0.1
         )
         // N.B. "name" is the name for the asset. The uploaded
         // file retains its filename.

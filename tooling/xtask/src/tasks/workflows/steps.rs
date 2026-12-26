@@ -114,7 +114,7 @@ impl From<CheckoutStep> for Step<Use> {
             .uses(
                 "actions",
                 "checkout",
-                "11bd71901bbe5b1630ceea73d27597364c9af683", // v4.2.2
+                "93cb6efe18208431cddfb8368fd83d5badbf9bfd", // v5.0.1
             )
             // prevent checkout action from running `git clean -ffdx` which
             // would delete the target directory
@@ -141,7 +141,7 @@ pub fn setup_pnpm() -> Step<Use> {
     named::uses(
         "pnpm",
         "action-setup",
-        "fe02b34f77f8bc703788d5817da081398fad5dd2", // v4.0.0
+        "fc06bc1257f339d1d5d8b3a19a8cae5388b55320", // v4.4.0
     )
     .add_with(("version", "9"))
 }
@@ -150,7 +150,7 @@ pub fn setup_node() -> Step<Use> {
     named::uses(
         "actions",
         "setup-node",
-        "49933ea5288caeca8642d1e84afbd3f7d6820020", // v4
+        "48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e", // v6.4.0
     )
     .add_with(("node-version", "20"))
 }
@@ -159,7 +159,7 @@ pub fn setup_sentry() -> Step<Use> {
     named::uses(
         "matbour",
         "setup-sentry-cli",
-        "3e938c54b3018bdd019973689ef984e033b0454b",
+        "ff4fff773f5e628fa214ebd19e46fb7289454ee2", // v3.0.0
     )
     .add_with(("token", vars::SENTRY_AUTH_TOKEN))
 }
@@ -229,7 +229,7 @@ pub fn cache_rust_dependencies_namespace() -> Step<Use> {
     named::uses(
         "actions",
         "cache",
-        "0057852bfaa89a56745cba8c7296529d2fc39830", // v4
+        "caa296126883cff596d87d8935842f9db880ef25", // v5.1.0
     )
     .add_with(("path", "~/.rustup"))
     .add_with((
