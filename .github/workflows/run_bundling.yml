@@ -36,7 +36,7 @@ jobs:
     - name: run_bundling::bundle_mac_aarch64
       run: ./script/bundle-mac aarch64-apple-darwin
     - name: '@actions/upload-artifact superzent-aarch64.dmg'
-      uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: superzent-aarch64.dmg
         path: target/aarch64-apple-darwin/release/superzent-aarch64.dmg

@@ -55,7 +55,7 @@ fn download_workflow_artifacts() -> Step<Use> {
     named::uses(
         "actions",
         "download-artifact",
-        "018cc2cf5baa6db3ef3c5f8a56943fffe632ef53", // v6.0.0
+        "3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c", // v8.0.1
     )
     .add_with(("path", "./artifacts/"))
 }

@@ -145,7 +145,7 @@ fn fetch_extension_repos(filter_repos_input: &WorkflowInput) -> (NamedJob, JobOu
         named::uses(
             "actions",
             "upload-artifact",
-            "330a01c490aca151604b8cf639adc76d48f6c5d4", // v5
+            "043fb46d1a93c77aae656e7c1c64a875d1fc6a0a", // v7.0.1
         )
         .add_with(("name", WORKFLOW_ARTIFACT_NAME))
         .add_with(("path", "extensions/workflows/**/*.yml"))
@@ -203,7 +203,7 @@ fn rollout_workflows_to_extension(
         named::uses(
             "actions",
             "download-artifact",
-            "018cc2cf5baa6db3ef3c5f8a56943fffe632ef53", // v6.0.0
+            "3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c", // v8.0.1
         )
         .add_with(("name", WORKFLOW_ARTIFACT_NAME))
         .add_with(("path", "workflow-files"))
