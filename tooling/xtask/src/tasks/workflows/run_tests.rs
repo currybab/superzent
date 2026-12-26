@@ -461,7 +461,7 @@ fn check_dependencies() -> NamedJob {
         named::uses(
             "clechasseur",
             "rs-cargo",
-            "8435b10f6e71c2e3d4d3b7573003a8ce4bfc6386", // v2
+            "2a8aa939121c79dd2b4305ed6bf83bc400ce1036", // v4.0.2
         )
         .add_with(("command", "install"))
         .add_with(("args", "cargo-machete@0.7.0"))
@@ -471,7 +471,7 @@ fn check_dependencies() -> NamedJob {
         named::uses(
             "clechasseur",
             "rs-cargo",
-            "8435b10f6e71c2e3d4d3b7573003a8ce4bfc6386", // v2
+            "2a8aa939121c79dd2b4305ed6bf83bc400ce1036", // v4.0.2
         )
         .add_with(("command", "machete"))
     }
@@ -484,7 +484,7 @@ fn check_dependencies() -> NamedJob {
         named::uses(
             "actions",
             "dependency-review-action",
-            "67d4f4bd7a9b17a0db54d2a7519187c65e339de8", // v4
+            "bbc44d14a204704ccc493733616cd1e93a0321ec", // v5.0.1
         )
         .if_condition(Expression::new("github.event_name == 'pull_request'"))
         .with(("license-check", false))

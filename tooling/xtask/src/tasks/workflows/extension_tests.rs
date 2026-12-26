@@ -157,7 +157,7 @@ pub fn cache_zed_extension_cli() -> (Step<Use>, StepOutput) {
     let step = named::uses(
         "actions",
         "cache",
-        "0057852bfaa89a56745cba8c7296529d2fc39830",
+        "caa296126883cff596d87d8935842f9db880ef25", // v5.1.0
     )
     .id("cache-zed-extension-cli")
     .with(

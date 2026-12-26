@@ -131,7 +131,7 @@ fn update_sha_in_extensions(publish_job: &NamedJob) -> NamedJob {
         named::uses(
             "actions",
             "checkout",
-            "11bd71901bbe5b1630ceea73d27597364c9af683", // v4
+            "93cb6efe18208431cddfb8368fd83d5badbf9bfd", // v5.0.1
         )
         .add_with(("repository", "zed-industries/extensions"))
         .add_with(("token", token.to_string()))

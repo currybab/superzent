@@ -64,7 +64,7 @@ fn run_autofix(pr_number: &WorkflowInput, run_clippy: &WorkflowInput) -> NamedJo
         named::uses(
             "clechasseur",
             "rs-cargo",
-            "8435b10f6e71c2e3d4d3b7573003a8ce4bfc6386", // v2
+            "2a8aa939121c79dd2b4305ed6bf83bc400ce1036", // v4.0.2
         )
         .add_with(("command", "install"))
         .add_with(("args", "cargo-machete@0.7.0"))
