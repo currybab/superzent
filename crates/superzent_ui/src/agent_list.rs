@@ -211,8 +211,24 @@ pub(crate) fn agent_icon(kind: Option<AgentKind>, screen_agent: Option<ScreenAge
     match (kind, screen_agent.map(ScreenAgent::id)) {
         (Some(AgentKind::Claude), _) => IconName::AiClaude,
         (Some(AgentKind::Codex), _) => IconName::AiOpenAi,
-        (None, Some("gemini")) => IconName::AiGemini,
+        (None, Some("amp")) => IconName::AiAmp,
+        (None, Some("antigravity")) => IconName::AiAntigravity,
+        (None, Some("cline")) => IconName::AiCline,
         (None, Some("copilot")) => IconName::Copilot,
+        (None, Some("cursor")) => IconName::AiCursor,
+        (None, Some("devin")) => IconName::AiDevin,
+        (None, Some("droid")) => IconName::AiDroid,
+        (None, Some("gemini")) => IconName::AiGemini,
+        (None, Some("goose")) => IconName::AiGoose,
+        (None, Some("grok")) => IconName::AiGrok,
+        (None, Some("hermes")) => IconName::AiHermes,
+        (None, Some("kilo")) => IconName::AiKilo,
+        (None, Some("kimi")) => IconName::AiKimi,
+        (None, Some("kiro")) => IconName::AiKiro,
+        (None, Some("opencode")) => IconName::AiOpenCode,
+        (None, Some("pi")) => IconName::AiPi,
+        (None, Some("qoder")) => IconName::AiQoder,
+        (None, Some("qwen")) => IconName::AiQwen,
         (None, Some(_)) => IconName::Sparkle,
         (None, None) => IconName::Terminal,
     }
@@ -655,6 +671,46 @@ mod tests {
         assert!(!terminal_title_is_a_summary(None, true));
         // Once the agent exits, the shell owns the title again.
         assert!(!terminal_title_is_a_summary(Some(AgentKind::Claude), false));
+    }
+
+    #[test]
+    fn agents_have_their_own_icon() {
+        let icon = |command: &str| {
+            let screen_agent = superzent_agent::identify_screen_agent(command, &[]);
+            assert!(screen_agent.is_some(), "{command} is not identified");
+            agent_icon(None, screen_agent)
+        };
+        for command in [
+            "agy",
+            "amp",
+            "cline",
+            "copilot",
+            "cursor-agent",
+            "devin",
+            "droid",
+            "gemini",
+            "goose",
+            "grok",
+            "hermes",
+            "kilo",
+            "kimi",
+            "kiro-cli",
+            "opencode",
+            "pi",
+            "qodercli",
+            "qwen",
+        ] {
+            assert_ne!(icon(command), IconName::Sparkle, "{command}");
+        }
+        assert_eq!(icon("grok"), IconName::AiGrok);
+        // Agents without a logo to use share a generic icon.
+        assert_eq!(icon("aider"), IconName::Sparkle);
+        assert_eq!(icon("crush"), IconName::Sparkle);
+        assert_eq!(
+            agent_icon(Some(AgentKind::Claude), None),
+            IconName::AiClaude
+        );
+        assert_eq!(agent_icon(None, None), IconName::Terminal);
     }
 
     #[test]
