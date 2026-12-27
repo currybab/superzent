@@ -320,10 +320,9 @@ fn agent_for_script(script: &str) -> Option<ScreenAgent> {
         AGENTS
             .iter()
             .position(|agent| {
-                agent
-                    .script_directories
-                    .iter()
-                    .any(|directory| script.contains(&format!("/{directory}")))
+                agent.script_directories.iter().any(|directory| {
+                    script.starts_with(directory) || script.contains(&format!("/{directory}"))
+                })
             })
             .map(ScreenAgent)
     })
@@ -639,6 +638,20 @@ mod tests {
                 ])
             ),
             Some(agent("qwen"))
+        );
+        assert_eq!(
+            identify_screen_agent(
+                "node",
+                &arguments(&["node", "node_modules/@qwen-code/qwen-code/dist/index.js"])
+            ),
+            Some(agent("qwen"))
+        );
+        assert_eq!(
+            identify_screen_agent(
+                "node",
+                &arguments(&["node", "/repo/not-cursor-agent/versions/1/index.js"])
+            ),
+            None
         );
         assert_eq!(
             identify_screen_agent("node", &arguments(&["node", "-e", "gemini"])),
