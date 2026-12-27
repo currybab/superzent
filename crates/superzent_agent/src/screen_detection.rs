@@ -29,81 +29,159 @@ pub struct ScreenAgent(usize);
 struct AgentSpec {
     id: &'static str,
     display_name: &'static str,
-    manifest: &'static str,
+    // Without rules the agent is still named and given an icon, but never seen to work.
+    manifest: Option<&'static str>,
     executables: &'static [&'static str],
-    // npm packages whose entry script a `node`/`bun` process may run directly.
-    packages: &'static [&'static str],
+    // Where the entry script lives when a runtime such as `node` runs it directly.
+    script_directories: &'static [&'static str],
 }
 
 const AGENTS: &[AgentSpec] = &[
     AgentSpec {
+        id: "aider",
+        display_name: "Aider",
+        manifest: None,
+        executables: &["aider"],
+        script_directories: &[],
+    },
+    AgentSpec {
         id: "amp",
         display_name: "Amp",
-        manifest: include_str!("../agent_detection/amp.toml"),
+        manifest: Some(include_str!("../agent_detection/amp.toml")),
         executables: &["amp", "amp-local"],
-        packages: &["@sourcegraph/amp"],
+        script_directories: &["node_modules/@sourcegraph/amp/"],
+    },
+    AgentSpec {
+        id: "antigravity",
+        display_name: "Antigravity CLI",
+        manifest: Some(include_str!("../agent_detection/antigravity.toml")),
+        executables: &["agy", "antigravity-cli"],
+        script_directories: &[],
+    },
+    AgentSpec {
+        id: "cline",
+        display_name: "Cline",
+        manifest: Some(include_str!("../agent_detection/cline.toml")),
+        executables: &["cline", ".cline"],
+        script_directories: &["node_modules/cline/"],
     },
     AgentSpec {
         id: "copilot",
         display_name: "Copilot CLI",
-        manifest: include_str!("../agent_detection/github-copilot.toml"),
+        manifest: Some(include_str!("../agent_detection/github-copilot.toml")),
         executables: &["copilot", "github-copilot", "ghcs"],
-        packages: &["@github/copilot"],
+        script_directories: &["node_modules/@github/copilot/"],
+    },
+    AgentSpec {
+        id: "crush",
+        display_name: "Crush",
+        manifest: None,
+        executables: &["crush"],
+        script_directories: &["node_modules/@charmland/crush/"],
     },
     AgentSpec {
         id: "cursor",
         display_name: "Cursor Agent",
-        manifest: include_str!("../agent_detection/cursor.toml"),
+        manifest: Some(include_str!("../agent_detection/cursor.toml")),
         executables: &["cursor-agent"],
-        packages: &[],
+        script_directories: &["cursor-agent/versions/"],
     },
     AgentSpec {
         id: "devin",
         display_name: "Devin",
-        manifest: include_str!("../agent_detection/devin.toml"),
+        manifest: Some(include_str!("../agent_detection/devin.toml")),
         executables: &["devin", "devin-cli"],
-        packages: &[],
+        script_directories: &[],
+    },
+    AgentSpec {
+        id: "droid",
+        display_name: "Droid",
+        manifest: Some(include_str!("../agent_detection/droid.toml")),
+        executables: &["droid"],
+        script_directories: &[],
     },
     AgentSpec {
         id: "gemini",
         display_name: "Gemini CLI",
-        manifest: include_str!("../agent_detection/gemini.toml"),
+        manifest: Some(include_str!("../agent_detection/gemini.toml")),
         executables: &["gemini"],
-        packages: &["@google/gemini-cli"],
+        script_directories: &["node_modules/@google/gemini-cli/"],
+    },
+    AgentSpec {
+        id: "goose",
+        display_name: "Goose",
+        manifest: None,
+        executables: &["goose"],
+        script_directories: &[],
+    },
+    AgentSpec {
+        id: "grok",
+        display_name: "Grok Build",
+        manifest: Some(include_str!("../agent_detection/grok.toml")),
+        executables: &["grok", "grok-build"],
+        script_directories: &[],
+    },
+    AgentSpec {
+        id: "hermes",
+        display_name: "Hermes Agent",
+        manifest: Some(include_str!("../agent_detection/hermes.toml")),
+        executables: &["hermes", "hermes-agent"],
+        script_directories: &[],
+    },
+    AgentSpec {
+        id: "kilo",
+        display_name: "Kilo Code",
+        manifest: Some(include_str!("../agent_detection/kilo.toml")),
+        executables: &["kilo", "kilocode", "kilo-code"],
+        script_directories: &["node_modules/@kilocode/cli/"],
     },
     AgentSpec {
         id: "kimi",
         display_name: "Kimi Code",
-        manifest: include_str!("../agent_detection/kimi.toml"),
+        manifest: Some(include_str!("../agent_detection/kimi.toml")),
         executables: &["kimi", "kimi-code"],
-        packages: &["@moonshot-ai/kimi-code"],
+        script_directories: &["node_modules/@moonshot-ai/kimi-code/"],
+    },
+    AgentSpec {
+        id: "kiro",
+        display_name: "Kiro CLI",
+        manifest: Some(include_str!("../agent_detection/kiro.toml")),
+        executables: &["kiro-cli", "kiro-cli-chat"],
+        script_directories: &[],
     },
     AgentSpec {
         id: "opencode",
         display_name: "OpenCode",
-        manifest: include_str!("../agent_detection/opencode.toml"),
+        manifest: Some(include_str!("../agent_detection/opencode.toml")),
         executables: &["opencode", "opencode2", "open-code"],
-        packages: &["opencode-ai"],
+        script_directories: &["node_modules/opencode-ai/"],
     },
     AgentSpec {
         id: "pi",
         display_name: "Pi",
-        manifest: include_str!("../agent_detection/pi.toml"),
+        manifest: Some(include_str!("../agent_detection/pi.toml")),
         executables: &["pi"],
-        packages: &["@earendil-works/pi-coding-agent"],
+        script_directories: &["node_modules/@earendil-works/pi-coding-agent/"],
+    },
+    AgentSpec {
+        id: "qoder",
+        display_name: "Qoder CLI",
+        manifest: Some(include_str!("../agent_detection/qodercli.toml")),
+        executables: &["qodercli", "qoderclicn"],
+        script_directories: &["node_modules/@qoder-ai/qodercli/"],
     },
     AgentSpec {
         id: "qwen",
         display_name: "Qwen Code",
-        manifest: include_str!("../agent_detection/qwen.toml"),
+        manifest: Some(include_str!("../agent_detection/qwen.toml")),
         executables: &["qwen", "qwen-code"],
-        packages: &["@qwen-code/qwen-code"],
+        script_directories: &["node_modules/@qwen-code/qwen-code/"],
     },
 ];
 
 const RUNTIMES: &[&str] = &["node", "nodejs", "bun", "deno"];
 // Runtime flags that run inline code or a module instead of a script.
-const RUNTIME_EVAL_FLAGS: &[&str] = &["-e", "--eval", "-p", "--print", "-m"];
+const RUNTIME_EVAL_FLAGS: &[&str] = &["-e", "--eval", "-p", "--print", "-m", "-c"];
 const RUNTIME_FLAGS_WITH_VALUE: &[&str] = &[
     "-r",
     "--require",
@@ -111,6 +189,8 @@ const RUNTIME_FLAGS_WITH_VALUE: &[&str] = &[
     "--loader",
     "--experimental-loader",
     "--inspect-port",
+    "-W",
+    "-X",
 ];
 
 impl ScreenAgent {
@@ -153,8 +233,8 @@ impl ScreenAgent {
     }
 }
 
-/// Finds the agent a terminal's foreground process runs, looking through `node`/`bun`
-/// launchers to the script they run.
+/// Finds the agent a terminal's foreground process runs, looking through runtimes such as
+/// `node` and `python` to the script they run.
 pub fn identify_screen_agent(process_name: &str, argv: &[String]) -> Option<ScreenAgent> {
     let names = [Some(process_name), argv.first().map(String::as_str)]
         .into_iter()
@@ -167,9 +247,19 @@ pub fn identify_screen_agent(process_name: &str, argv: &[String]) -> Option<Scre
         .or_else(|| {
             names
                 .iter()
-                .any(|name| RUNTIMES.contains(&name.as_str()))
+                .any(|name| is_runtime(name))
                 .then(|| runtime_script(argv).and_then(agent_for_script))
                 .flatten()
+        })
+}
+
+fn is_runtime(name: &str) -> bool {
+    RUNTIMES.contains(&name)
+        // Python processes are named after their version, such as `python3.12`.
+        || name.strip_prefix("python").is_some_and(|version| {
+            version
+                .chars()
+                .all(|character| character.is_ascii_digit() || character == '.')
         })
 }
 
@@ -187,10 +277,21 @@ fn executable_name(path: &str) -> String {
 }
 
 fn agent_for_executable(name: &str) -> Option<ScreenAgent> {
+    let name = without_version(name);
     AGENTS
         .iter()
         .position(|agent| agent.executables.contains(&name))
         .map(ScreenAgent)
+}
+
+/// Grok's launcher links to a binary named after its version, such as `grok-1.0.116-macos`,
+/// and can go by another name (`agent`) that leaves only the process name to go by.
+fn without_version(name: &str) -> &str {
+    name.match_indices('-')
+        .find(|(index, _)| {
+            name[index + 1..].starts_with(|character: char| character.is_ascii_digit())
+        })
+        .map_or(name, |(index, _)| &name[..index])
 }
 
 fn runtime_script(argv: &[String]) -> Option<&str> {
@@ -219,10 +320,9 @@ fn agent_for_script(script: &str) -> Option<ScreenAgent> {
         AGENTS
             .iter()
             .position(|agent| {
-                agent
-                    .packages
-                    .iter()
-                    .any(|package| script.contains(&format!("node_modules/{package}/")))
+                agent.script_directories.iter().any(|directory| {
+                    script.starts_with(directory) || script.contains(&format!("/{directory}"))
+                })
             })
             .map(ScreenAgent)
     })
@@ -342,7 +442,7 @@ impl CompiledGate {
 static COMPILED_RULES: LazyLock<Vec<Option<Vec<CompiledRule>>>> = LazyLock::new(|| {
     AGENTS
         .iter()
-        .map(|agent| match compile_manifest(agent.manifest) {
+        .map(|agent| match compile_manifest(agent.manifest?) {
             Ok(rules) => Some(rules),
             Err(error) => {
                 log::error!("invalid agent detection rules for {}: {error}", agent.id);
@@ -491,7 +591,10 @@ mod tests {
     #[test]
     fn every_bundled_manifest_compiles() {
         for agent in AGENTS {
-            if let Err(error) = compile_manifest(agent.manifest) {
+            let Some(manifest) = agent.manifest else {
+                continue;
+            };
+            if let Err(error) = compile_manifest(manifest) {
                 panic!("{}: {error}", agent.id);
             }
         }
@@ -537,12 +640,86 @@ mod tests {
             Some(agent("qwen"))
         );
         assert_eq!(
+            identify_screen_agent(
+                "node",
+                &arguments(&["node", "node_modules/@qwen-code/qwen-code/dist/index.js"])
+            ),
+            Some(agent("qwen"))
+        );
+        assert_eq!(
+            identify_screen_agent(
+                "node",
+                &arguments(&["node", "/repo/not-cursor-agent/versions/1/index.js"])
+            ),
+            None
+        );
+        assert_eq!(
             identify_screen_agent("node", &arguments(&["node", "-e", "gemini"])),
             None
         );
         assert_eq!(
             identify_screen_agent("node", &arguments(&["node", "server.js"])),
             None
+        );
+    }
+
+    #[test]
+    fn cursor_is_identified_when_launched_as_agent() {
+        let argv = |script| arguments(&["/Users/me/.local/bin/agent", "--use-system-ca", script]);
+        assert_eq!(
+            identify_screen_agent(
+                "node",
+                &argv("/Users/me/.local/share/cursor-agent/versions/2026.05.20-2b5dd59/index.js")
+            ),
+            Some(agent("cursor"))
+        );
+        // `agent` alone is too common a name to go by.
+        assert_eq!(
+            identify_screen_agent("node", &argv("/Users/me/agent/index.js")),
+            None
+        );
+    }
+
+    #[test]
+    fn versioned_binaries_are_identified_whatever_they_are_launched_as() {
+        // macOS cuts process names short.
+        assert_eq!(
+            identify_screen_agent("grok-1.0.116-mac", &arguments(&["agent"])),
+            Some(agent("grok"))
+        );
+        assert_eq!(identify_screen_agent("agent", &arguments(&["agent"])), None);
+    }
+
+    #[test]
+    fn agents_launched_through_python_are_identified_by_their_script() {
+        assert_eq!(
+            identify_screen_agent(
+                "python3.10",
+                &arguments(&[
+                    "/usr/local/bin/python3.10",
+                    "/usr/local/bin/aider",
+                    "--no-git"
+                ])
+            ),
+            Some(agent("aider"))
+        );
+        assert_eq!(
+            identify_screen_agent("Python", &arguments(&["python", "-c", "aider"])),
+            None
+        );
+        assert_eq!(
+            identify_screen_agent("pythonista", &arguments(&["pythonista", "aider"])),
+            None
+        );
+    }
+
+    #[test]
+    fn an_agent_without_rules_is_identified_but_stays_idle() {
+        let goose = identify_screen_agent("goose", &arguments(&["goose", "session"]));
+        assert_eq!(goose, Some(agent("goose")));
+        assert_eq!(
+            goose.map(|goose| goose.detect("⠋ working", "").state),
+            Some(ScreenAgentState::Idle)
         );
     }
 
