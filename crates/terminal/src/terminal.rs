@@ -47,6 +47,7 @@ use serde::{Deserialize, Serialize};
 use settings::Settings;
 use smol::channel::{Receiver, Sender};
 use task::{HideStrategy, Shell, SpawnInTerminal};
+use terminal_graphics::{ImageStore, PLACEHOLDER, strip_placeholders};
 use terminal_hyperlinks::RegexSearches;
 use terminal_settings::{AlternateScroll, CursorShape, TerminalSettings};
 use theme::{ActiveTheme, Theme};
@@ -129,6 +130,9 @@ pub fn insert_zed_terminal_env(
     env.insert("TERM".to_string(), "xterm-256color".to_string());
     env.insert("COLORTERM".to_string(), "truecolor".to_string());
     env.insert("TERM_PROGRAM_VERSION".to_string(), version.to_string());
+    // Read by the agent launcher. Images are not picked out of the output on Windows.
+    #[cfg(unix)]
+    env.insert("SUPERZENT_TERMINAL_IMAGES".to_string(), "1".to_string());
 }
 
 ///Upward flowing events, for changing the title and such
@@ -187,6 +191,16 @@ enum InternalEvent {
 ///A translation struct for Alacritty to communicate with us from their event loop
 #[derive(Clone)]
 pub struct ZedListener(pub UnboundedSender<AlacTermEvent>);
+
+fn selection_text(term: &Term<ZedListener>) -> Option<String> {
+    let text = term.selection_to_string()?;
+    if !text.contains(PLACEHOLDER) {
+        return Some(text);
+    }
+    // Copying an image on its own must not replace the clipboard with nothing.
+    let text = strip_placeholders(text);
+    (!text.trim().is_empty()).then_some(text)
+}
 
 impl EventListener for ZedListener {
     fn send_event(&self, event: AlacTermEvent) {
@@ -389,6 +403,7 @@ impl TerminalBuilder {
             terminal_type: TerminalType::DisplayOnly,
             completion_tx: None,
             term,
+            images: Arc::default(),
             term_config: config,
             title_override: None,
             events: VecDeque::with_capacity(10),
@@ -614,6 +629,25 @@ impl TerminalBuilder {
 
             let pty_info = PtyProcessInfo::new(&pty);
 
+            let images = Arc::new(ImageStore::default());
+            #[cfg(unix)]
+            let pty = {
+                let (sink, receiver) = terminal_graphics::channel();
+                let images = images.clone();
+                let events_tx = events_tx.clone();
+                background_executor
+                    .spawn(async move {
+                        images
+                            .process(receiver, || {
+                                ZedListener(events_tx.clone()).send_event(AlacTermEvent::Wakeup)
+                            })
+                            .await
+                    })
+                    .detach();
+                terminal_graphics::GraphicsPty::new(pty, sink)
+                    .context("failed to read images from the pty")?
+            };
+
             //And connect them together
             let event_loop = EventLoop::new(
                 term.clone(),
@@ -636,6 +670,7 @@ impl TerminalBuilder {
                 },
                 completion_tx,
                 term,
+                images,
                 term_config: config,
                 title_override: terminal_title_override,
                 events: VecDeque::with_capacity(10), //Should never get this high.
@@ -712,6 +747,12 @@ impl TerminalBuilder {
     }
 
     pub fn subscribe(mut self, cx: &Context<Terminal>) -> Terminal {
+        cx.on_release(|terminal, cx| {
+            terminal.images.clear();
+            terminal.release_retired_images(cx);
+        })
+        .detach();
+
         //Event loop
         self.terminal.event_loop_task = cx.spawn(async move |terminal, cx| {
             while let Some(event) = self.events_rx.next().await {
@@ -871,6 +912,7 @@ pub struct Terminal {
     terminal_type: TerminalType,
     completion_tx: Option<Sender<Option<ExitStatus>>>,
     term: Arc<FairMutex<Term<ZedListener>>>,
+    images: Arc<ImageStore>,
     term_config: Config,
     events: VecDeque<InternalEvent>,
     /// This is only used for mouse mode cell change detection
@@ -1012,6 +1054,7 @@ impl Terminal {
                 //NOOP, Handled in render
             }
             AlacTermEvent::Wakeup => {
+                self.release_retired_images(cx);
                 cx.emit(Event::Wakeup);
 
                 if let TerminalType::Pty { info, .. } = &self.terminal_type {
@@ -1035,6 +1078,16 @@ impl Terminal {
                 self.register_task_finished(Some(exit_status), cx);
             }
         }
+    }
+
+    fn release_retired_images(&self, cx: &mut App) {
+        for image in self.images.take_retired() {
+            cx.drop_image(image, None);
+        }
+    }
+
+    pub fn images(&self) -> &ImageStore {
+        &self.images
     }
 
     pub fn selection_started(&self) -> bool {
@@ -1135,7 +1188,7 @@ impl Terminal {
                         term.selection = Some(selection);
 
                         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-                        if let Some(selection_text) = term.selection_to_string() {
+                        if let Some(selection_text) = selection_text(term) {
                             cx.write_to_primary(ClipboardItem::new_string(selection_text));
                         }
 
@@ -1149,7 +1202,7 @@ impl Terminal {
                 term.selection = selection.as_ref().map(|(sel, _)| sel.clone());
 
                 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-                if let Some(selection_text) = term.selection_to_string() {
+                if let Some(selection_text) = selection_text(term) {
                     cx.write_to_primary(ClipboardItem::new_string(selection_text));
                 }
 
@@ -1171,7 +1224,7 @@ impl Terminal {
                     term.selection = Some(selection);
 
                     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-                    if let Some(selection_text) = term.selection_to_string() {
+                    if let Some(selection_text) = selection_text(term) {
                         cx.write_to_primary(ClipboardItem::new_string(selection_text));
                     }
 
@@ -1182,7 +1235,7 @@ impl Terminal {
 
             InternalEvent::Copy(keep_selection) => {
                 trace!("Copying selection: keep_selection={keep_selection:?}");
-                if let Some(txt) = term.selection_to_string() {
+                if let Some(txt) = selection_text(term) {
                     cx.write_to_clipboard(ClipboardItem::new_string(txt));
                     if !keep_selection.unwrap_or_else(|| {
                         let settings = TerminalSettings::get_global(cx);
@@ -1711,7 +1764,7 @@ impl Terminal {
         }));
 
         let selection_text = if content.selection.is_some() {
-            term.selection_to_string()
+            selection_text(term)
         } else {
             None
         };
@@ -1735,7 +1788,7 @@ impl Terminal {
         let term = self.term.lock_unfair();
         let start = AlacPoint::new(term.topmost_line(), Column(0));
         let end = AlacPoint::new(term.bottommost_line(), term.last_column());
-        term.bounds_to_string(start, end)
+        strip_placeholders(term.bounds_to_string(start, end))
     }
 
     pub fn last_n_non_empty_lines(&self, n: usize) -> Vec<String> {
@@ -1786,7 +1839,7 @@ impl Terminal {
     }
 
     fn process_line(&self, line: String) -> Option<String> {
-        let trimmed = line.trim_end().to_string();
+        let trimmed = strip_placeholders(line).trim_end().to_string();
         if !trimmed.is_empty() {
             Some(trimmed)
         } else {
@@ -2914,6 +2967,66 @@ mod tests {
             content_after.contains("from_injection"),
             "expected injected output to appear, got: {content_after}"
         );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_images_are_read_from_the_pty(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+
+        let recording = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../terminal_graphics/fixtures/claude_code_2_1_358_thumbnail.bin"
+        );
+        let (terminal, completion_rx) = build_test_terminal(cx, "cat", &[recording]).await;
+        assert_eq!(
+            completion_rx.recv().await.unwrap(),
+            Some(ExitStatus::default())
+        );
+        cx.run_until_parked();
+
+        terminal.update(cx, |terminal, _| {
+            assert!(terminal.images().get(15014207).is_some());
+            assert_eq!(terminal.get_content().trim(), "");
+            assert_eq!(terminal.last_n_non_empty_lines(10), Vec::<String>::new());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_selected_images_are_not_copied_as_text(cx: &mut TestAppContext) {
+        let builder = cx.update(|cx| {
+            TerminalBuilder::new_display_only(
+                CursorShape::default(),
+                AlternateScroll::On,
+                None,
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+            )
+            .unwrap()
+        });
+        let terminal = cx.new(|cx| builder.subscribe(cx));
+        terminal.update(cx, |terminal, cx| {
+            let placeholder = format!("{PLACEHOLDER}\u{305}\u{305}");
+            terminal.write_output(format!("{placeholder}{placeholder}ab").as_bytes(), cx);
+
+            let select = |columns: std::ops::Range<usize>| {
+                let mut term = terminal.term.lock();
+                let mut selection = Selection::new(
+                    SelectionType::Simple,
+                    AlacPoint::new(Line(0), Column(columns.start)),
+                    AlacDirection::Left,
+                );
+                selection.update(
+                    AlacPoint::new(Line(0), Column(columns.end - 1)),
+                    AlacDirection::Right,
+                );
+                term.selection = Some(selection);
+                selection_text(&term)
+            };
+            assert_eq!(select(0..2), None);
+            assert_eq!(select(1..4).as_deref(), Some("ab"));
+        });
     }
 
     // TODO should be tested on Linux too, but does not work there well

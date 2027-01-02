@@ -101,6 +101,8 @@ extend-ignore-re = [
     # Abbreviation for foreignObject in mermaid SVG processing
     "fo",
     # Mermaid CSS class name for state diagram composites
-    "composit"
+    "composit",
+    # Hexadecimal digits of a character, such as `\u{2ded}`
+    '\\u\{[0-9a-fA-F]+\}'
 ]
 check-filename = true

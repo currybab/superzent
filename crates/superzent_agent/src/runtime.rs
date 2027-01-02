@@ -32,6 +32,14 @@ const PROMPT_TITLE_MAX_CHARS: usize = 120;
 const NOTIFY_SCRIPT_FILE_NAME: &str = "notify.sh";
 const WRAPPER_MARKER: &str = "# Superzent agent wrapper v1";
 
+const CLAUDE_TERMINAL_IMAGES: &str = r#"
+# Claude Code only shows images in terminals it knows by name, unless told otherwise. Multiplexers
+# don't pass images on, and would leave an empty box in their place.
+if [ "${SUPERZENT_TERMINAL_IMAGES:-}" = "1" ] && [ -z "${TMUX:-}${STY:-}${ZELLIJ:-}" ]; then
+  export CLAUDE_CODE_FORCE_TERMINAL_IMAGES="${CLAUDE_CODE_FORCE_TERMINAL_IMAGES:-1}"
+fi
+"#;
+
 const WRAPPER_NOTIFICATION_SCOPE: &str = r#"
 # A nested agent belongs to its outer agent's request, not a new terminal task.
 if [ -n "$SUPERZENT_TERMINAL_ID" ]; then
@@ -852,6 +860,7 @@ fi
 
 {WRAPPER_NOTIFICATION_SCOPE}
 export {AGENT_KIND_ENV_VAR}=claude
+{CLAUDE_TERMINAL_IMAGES}
 {WRAPPER_LAUNCH_ARGS}
 if [ "$_superzent_debug_enabled" = "1" ]; then
   echo "$(date '+%H:%M:%S') claude wrapper exec REAL_BIN=$REAL_BIN" >> "$_superzent_debug_log"
@@ -1612,6 +1621,50 @@ bash "$SUPERZENT_TEST_NOTIFY_SCRIPT" "$SUPERZENT_TEST_CHILD_STOP"
                 Some(PathBuf::from("/work/.claude"))
             );
             assert!(event.skips_claude_history);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_wrapper_enables_images_only_where_they_can_be_shown() {
+        const VARIABLE: &str = "CLAUDE_CODE_FORCE_TERMINAL_IMAGES";
+        let directory = tempfile::tempdir().expect("create wrapper test directory");
+        let (claude, _) = write_test_wrappers(directory.path());
+        let binary = directory.path().join("real-claude");
+        write_executable_file(
+            &binary,
+            format!("#!/bin/bash\nprintf '%s' \"${{{VARIABLE}-unset}}\"\n"),
+        )
+        .expect("write agent");
+
+        for (env, expected) in [
+            (&[("SUPERZENT_TERMINAL_IMAGES", "1")][..], "1"),
+            (&[], "unset"),
+            (
+                &[
+                    ("SUPERZENT_TERMINAL_IMAGES", "1"),
+                    ("TMUX", "/tmp/tmux,1,0"),
+                ],
+                "unset",
+            ),
+            (&[("SUPERZENT_TERMINAL_IMAGES", "1"), (VARIABLE, "0")], "0"),
+        ] {
+            let mut command = smol::process::Command::new(&claude);
+            for variable in [
+                "SUPERZENT_TERMINAL_IMAGES",
+                "TMUX",
+                "STY",
+                "ZELLIJ",
+                VARIABLE,
+            ] {
+                command.env_remove(variable);
+            }
+            command
+                .env(AGENT_REAL_CLAUDE_BIN_ENV_VAR, &binary)
+                .envs(env.iter().copied());
+            let output = smol::block_on(command.output()).expect("run Claude wrapper");
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(String::from_utf8_lossy(&output.stdout), expected, "{env:?}");
         }
     }
 

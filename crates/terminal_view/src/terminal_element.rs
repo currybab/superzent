@@ -5,9 +5,9 @@ use gpui::{
     Element, ElementId, Entity, FocusHandle, Font, FontFeatures, FontStyle, FontWeight,
     GlobalElementId, HighlightStyle, Hitbox, Hsla, InputHandler, InteractiveElement, Interactivity,
     IntoElement, LayoutId, Length, ModifiersChangedEvent, MouseButton, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, StatefulInteractiveElement, StrikethroughStyle, Styled, TextRun,
-    TextStyle, UTF16Selection, UnderlineStyle, WeakEntity, WhiteSpace, Window, div, fill, point,
-    px, relative, size,
+    MouseUpEvent, ObjectFit, Pixels, Point, StatefulInteractiveElement, StrikethroughStyle, Styled,
+    TextRun, TextStyle, UTF16Selection, UnderlineStyle, WeakEntity, WhiteSpace, Window, div, fill,
+    point, px, relative, size,
 };
 use itertools::Itertools;
 use language::CursorShape;
@@ -26,6 +26,7 @@ use terminal::{
     },
     terminal_settings::TerminalSettings,
 };
+use terminal_graphics::{ImageFragment, ImageStore, PLACEHOLDER, StoredImage, image_fragments};
 use theme::{ActiveTheme, Theme, ThemeSettings};
 use ui::utils::ensure_minimum_contrast;
 use ui::{ParentElement, Tooltip};
@@ -42,6 +43,7 @@ pub struct LayoutState {
     hitbox: Hitbox,
     batched_text_runs: Vec<BatchedTextRun>,
     rects: Vec<LayoutRect>,
+    images: Vec<(ImageFragment, StoredImage)>,
     relative_highlighted_ranges: Vec<(RangeInclusive<AlacPoint>, Hsla)>,
     cursor: Option<CursorLayout>,
     ime_cursor_bounds: Option<Bounds<Pixels>>,
@@ -395,6 +397,10 @@ impl TerminalElement {
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                     continue;
                 }
+                // The image itself is painted over these cells
+                if cell.c == PLACEHOLDER {
+                    continue;
+                }
                 let character = match cell.c {
                     '\t' => ' ',
                     character => character,
@@ -507,6 +513,25 @@ impl TerminalElement {
         );
 
         (rects, batched_runs)
+    }
+
+    fn layout_images(
+        cells: &[IndexedCell],
+        images: &ImageStore,
+    ) -> Vec<(ImageFragment, StoredImage)> {
+        let Some(first_line) = cells.first().map(|cell| cell.point.line.0) else {
+            return Vec::new();
+        };
+        image_fragments(cells.iter().map(|cell| {
+            (
+                cell.point.line.0 - first_line,
+                cell.point.column.0 as i32,
+                &cell.cell,
+            )
+        }))
+        .into_iter()
+        .filter_map(|fragment| Some((fragment, images.get(fragment.image_id)?)))
+        .collect()
     }
 
     /// Computes the cursor position based on the cursor point and terminal dimensions.
@@ -1173,6 +1198,8 @@ impl Element for TerminalElement {
                     )
                 };
 
+                let images = TerminalElement::layout_images(cells, self.terminal.read(cx).images());
+
                 // Layout cursor. Rectangle is used for IME, so we should lay it out even
                 // if we don't end up showing it.
                 let cursor_point = DisplayCursor::from(cursor.point, display_offset);
@@ -1274,6 +1301,7 @@ impl Element for TerminalElement {
                     background_color,
                     dimensions,
                     rects,
+                    images,
                     relative_highlighted_ranges,
                     mode,
                     display_offset,
@@ -1382,6 +1410,10 @@ impl Element for TerminalElement {
                         }
                     }
 
+                    for (fragment, stored) in &layout.images {
+                        paint_image_fragment(fragment, stored, origin, &layout.dimensions, window);
+                    }
+
                     // Paint batched text runs instead of individual cells
                     let text_paint_start = Instant::now();
                     for batch in &layout.batched_text_runs {
@@ -1460,6 +1492,69 @@ impl Element for TerminalElement {
             );
         });
     }
+}
+
+fn paint_image_fragment(
+    fragment: &ImageFragment,
+    stored: &StoredImage,
+    origin: Point<Pixels>,
+    dimensions: &TerminalBounds,
+    window: &mut Window,
+) {
+    let (visible_bounds, image_bounds) =
+        image_fragment_bounds(fragment, stored, origin, dimensions);
+    window.with_content_mask(
+        Some(ContentMask {
+            bounds: visible_bounds,
+        }),
+        |window| {
+            window
+                .paint_image(
+                    image_bounds,
+                    Default::default(),
+                    stored.image.clone(),
+                    0,
+                    false,
+                )
+                .log_err();
+        },
+    );
+}
+
+/// Returns the bounds of the cells that show a part of an image, and of the whole image.
+fn image_fragment_bounds(
+    fragment: &ImageFragment,
+    stored: &StoredImage,
+    origin: Point<Pixels>,
+    dimensions: &TerminalBounds,
+) -> (Bounds<Pixels>, Bounds<Pixels>) {
+    let cell_bounds = |column: f32, line: f32, columns: u32, lines: u32| {
+        Bounds::new(
+            origin
+                + point(
+                    column * dimensions.cell_width(),
+                    line * dimensions.line_height(),
+                ),
+            size(
+                columns as f32 * dimensions.cell_width(),
+                lines as f32 * dimensions.line_height(),
+            ),
+        )
+    };
+    let visible_bounds = cell_bounds(
+        fragment.column as f32,
+        fragment.line as f32,
+        fragment.columns,
+        fragment.lines,
+    );
+    let placement_bounds = cell_bounds(
+        fragment.column as f32 - fragment.image_column as f32,
+        fragment.line as f32 - fragment.image_row as f32,
+        stored.placement.columns,
+        stored.placement.rows,
+    );
+    let image_bounds = ObjectFit::Contain.get_bounds(placement_bounds, stored.image.size(0));
+    (visible_bounds, image_bounds)
 }
 
 impl IntoElement for TerminalElement {
@@ -1722,7 +1817,10 @@ pub fn convert_color(fg: &terminal::alacritty_terminal::vte::ansi::Color, theme:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{AbsoluteLength, Hsla, TestAppContext, font};
+    use gpui::{AbsoluteLength, Hsla, RenderImage, TestAppContext, font};
+    use image::{Frame, RgbaImage};
+    use std::sync::Arc;
+    use terminal_graphics::Placement;
     use ui::utils::apca_contrast;
 
     #[gpui::test]
@@ -1740,6 +1838,61 @@ mod tests {
         });
         let texts = runs.iter().map(|run| run.text.as_str()).collect::<Vec<_>>();
         assert_eq!(texts, ["ab", " ab"]);
+    }
+
+    #[gpui::test]
+    async fn test_layout_grid_leaves_out_image_placeholders(cx: &mut TestAppContext) {
+        let (project, _, window) = crate::tests::init_test_with_window(cx).await;
+        let (_, terminal, _) = crate::tests::add_display_only_terminal(&project, window, true, cx);
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        terminal.update_in(&mut cx, |terminal, window, cx| {
+            let placeholder = format!("{PLACEHOLDER}\u{305}\u{305}");
+            terminal.write_output(format!("a{placeholder}b").as_bytes(), cx);
+            terminal.sync(window, cx);
+        });
+        let cells = terminal.read_with(&cx, |terminal, _| terminal.last_content().cells.clone());
+        let (_, runs) = cx.update(|_, cx| {
+            TerminalElement::layout_grid(cells.into_iter(), 0, &TextStyle::default(), None, 0., cx)
+        });
+        let texts = runs.iter().map(|run| run.text.as_str()).collect::<Vec<_>>();
+        assert_eq!(texts, ["a", "b"]);
+    }
+
+    #[test]
+    fn test_image_fragment_bounds_of_a_partly_visible_image() {
+        // A square image in a box of 8 by 2 cells that are 10 by 20 pixels, so 40 pixels wide
+        // after scaling and centered, with its upper half scrolled out of view.
+        let stored = StoredImage {
+            image: Arc::new(RenderImage::new(vec![Frame::new(RgbaImage::new(4, 4))])),
+            placement: Placement {
+                columns: 8,
+                rows: 2,
+            },
+        };
+        let fragment = ImageFragment {
+            image_id: 1,
+            line: 0,
+            column: 3,
+            lines: 1,
+            columns: 8,
+            image_row: 1,
+            image_column: 0,
+        };
+        let dimensions = TerminalBounds::new(
+            px(20.),
+            px(10.),
+            Bounds::new(Point::default(), size(px(800.), px(400.))),
+        );
+        let (visible_bounds, image_bounds) =
+            image_fragment_bounds(&fragment, &stored, point(px(5.), px(7.)), &dimensions);
+        assert_eq!(
+            visible_bounds,
+            Bounds::new(point(px(35.), px(7.)), size(px(80.), px(20.)))
+        );
+        assert_eq!(
+            image_bounds,
+            Bounds::new(point(px(55.), px(-13.)), size(px(40.), px(40.)))
+        );
     }
 
     #[test]

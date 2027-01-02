@@ -36,6 +36,7 @@ settings.workspace = true
 sysinfo.workspace = true
 smol.workspace = true
 task.workspace = true
+terminal_graphics.workspace = true
 theme.workspace = true
 thiserror.workspace = true
 url.workspace = true
