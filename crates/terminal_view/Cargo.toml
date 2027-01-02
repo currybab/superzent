@@ -45,6 +45,7 @@ settings.workspace = true
 superzent_model.workspace = true
 shellexpand.workspace = true
 terminal.workspace = true
+terminal_graphics.workspace = true
 theme.workspace = true
 ui.workspace = true
 util.workspace = true
@@ -54,6 +55,7 @@ zed_actions.workspace = true
 [dev-dependencies]
 editor = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
+image.workspace = true
 project = { workspace = true, features = ["test-support"] }
 remote = { workspace = true, features = ["test-support"] }
 release_channel.workspace = true

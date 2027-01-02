@@ -18408,6 +18408,7 @@ dependencies = [
  "smol",
  "sysinfo 0.37.2",
  "task",
+ "terminal_graphics",
  "theme",
  "thiserror 2.0.21",
  "url",
@@ -18415,6 +18416,24 @@ dependencies = [
  "util",
  "util_macros",
  "windows 0.61.3",
+]
+
+[[package]]
+name = "terminal_graphics"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "anyhow",
+ "base64 0.22.1",
+ "collections",
+ "futures 0.3.32",
+ "gpui",
+ "image",
+ "log",
+ "memchr",
+ "parking_lot",
+ "polling",
+ "util",
 ]
 
 [[package]]
@@ -18442,6 +18461,7 @@ dependencies = [
  "futures 0.3.32",
  "fuzzy",
  "gpui",
+ "image",
  "itertools 0.14.0",
  "language",
  "log",
@@ -18462,6 +18482,7 @@ dependencies = [
  "superzent_model",
  "task",
  "terminal",
+ "terminal_graphics",
  "theme",
  "ui",
  "util",
